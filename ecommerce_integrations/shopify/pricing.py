@@ -279,8 +279,12 @@ def reconcile_all_prices() -> None:
 		"select distinct erpnext_item_code from `tabEcommerce Item` where integration = %s", MODULE_NAME
 	)
 	codes = sorted(set(sellable_items(priced)) | set(sellable_items(linked)))
-	for i in range(0, len(codes), CHUNK):
-		apply_prices(codes[i : i + CHUNK], setting)
+	from ecommerce_integrations.shopify.activity import Tracker
+
+	with Tracker("price_check", _("Nightly price check"), total=len(codes)) as tracker:
+		for i in range(0, len(codes), CHUNK):
+			apply_prices(codes[i : i + CHUNK], setting)
+			tracker.step(min(i + CHUNK, len(codes)), force=True)
 
 
 def _push_price(variant_id, price) -> None:
@@ -342,18 +346,25 @@ def process_queue() -> None:
 	if not is_enabled(setting):
 		return
 	frappe.set_user("Administrator")
+	from ecommerce_integrations.shopify.activity import Tracker
+
 	cache = frappe.cache()
-	while True:
-		codes = []
-		for _i in range(CHUNK):
-			code = cache.spop(PENDING_KEY)
-			if not code:
+	done = 0
+	with Tracker("price_queue", _("Price updates")) as tracker:
+		while True:
+			codes = []
+			for _i in range(CHUNK):
+				code = cache.spop(PENDING_KEY)
+				if not code:
+					break
+				codes.append(frappe.safe_decode(code))
+			if not codes:
 				break
-			codes.append(frappe.safe_decode(code))
-		if not codes:
-			break
-		# a template's price is its variants' price when they have none of their own
-		apply_prices(sellable_items(codes), setting)
+			# a template's price is its variants' price when they have none of their own
+			items = sellable_items(codes)
+			apply_prices(items, setting)
+			done += len(items)
+			tracker.step(done, force=True)
 
 
 def on_item_validate(doc, method=None):

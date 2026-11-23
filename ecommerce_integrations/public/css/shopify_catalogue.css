@@ -189,6 +189,10 @@ body.scat-page .scat { --navbar-height: 0px; }
 .tone-warn .scat-count:not(.is-zero) { background: var(--sc-warn-soft); color: var(--sc-warn); }
 
 .scat-foot { border-top: 1px solid var(--sc-line); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.scat-bg { display: flex; gap: 8px; align-items: flex-start; color: var(--sc-text-3); font-size: 11.5px; line-height: 1.35; }
+.scat-bg b { display: block; color: var(--sc-text-2); font-weight: 600; }
+.scat-bg svg.icon { flex: 0 0 13px; width: 13px; height: 13px; margin-top: 1px; color: var(--sc-accent); animation: scatSpin 1.6s linear infinite; }
+.scat.is-rail .scat-bg span { display: none; }
 .scat-fresh { display: flex; align-items: center; gap: 8px; color: var(--sc-text-3); font-size: 11.5px; line-height: 1.3; min-width: 0; }
 .scat-fresh-text { flex: 1; min-width: 0; }
 .scat-fresh-text b { color: var(--sc-text-2); font-weight: 600; display: block; }

@@ -167,6 +167,14 @@ frappe.provide("shopify");
 		import: { label: __("Import"), icon: "arrow-down-left", method: "import_from_shopify", key: "product_id" },
 		prices: { label: __("Update prices"), icon: "money-coins-1", method: "update_prices", key: "item_code" },
 	};
+	const ACTIVE = ["queued", "running"];
+	const is_active = (job) => !!job && ACTIVE.includes(job.status);
+	// "No-stock status update (120 of ~2,126)"
+	const activity_text = (a, lower) => {
+		const label = lower ? a.label.charAt(0).toLowerCase() + a.label.slice(1) : a.label;
+		if (a.total) return `${label} (${__("{0} of {1}", [num(a.done), (a.approx ? "~" : "") + num(a.total)])})`;
+		return a.done ? `${label} (${__("{0} so far", [num(a.done)])})` : label;
+	};
 	const JOB_VERBS = {
 		send: __("Sending to Shopify"),
 		publish: __("Publishing"),
@@ -427,6 +435,7 @@ frappe.provide("shopify");
 				this.meta = message;
 				this.job = message.job;
 				this.snapshot = message.snapshot;
+				this.activities = message.activities || [];
 				this.$side.find(".scat-brand-shop").text(message.shop || __("Shopify not set up"));
 				const admin = message.shop_handle
 					? `https://admin.shopify.com/store/${encodeURIComponent(message.shop_handle)}/products`
@@ -436,7 +445,7 @@ frappe.provide("shopify");
 				this.render_fresh();
 				this.render_notices();
 				this.render_job();
-				if (this.job && this.job.status === "running") this.poll_job();
+				if (is_active(this.job)) this.poll_job();
 				if (this.snapshot.refreshing) this.poll_snapshot();
 			});
 		}
@@ -572,7 +581,17 @@ frappe.provide("shopify");
 			});
 		}
 
+		render_background() {
+			const others = (this.activities || []).filter((a) => a.name !== "catalogue_job");
+			let $bg = this.$side.find(".scat-bg");
+			if (!$bg.length) $bg = $(`<div class="scat-bg" role="status"></div>`).insertBefore(this.$side.find(".scat-fresh"));
+			$bg.html(others.length ? `${icon("refresh")}<span><b>${__("In the background")}</b>${others.map((a) => esc(activity_text(a))).join("<br>")}</span>` : "").toggle(!!others.length);
+			clearTimeout(this.bg_timer);
+			if (others.length && !is_active(this.job)) this.bg_timer = setTimeout(() => this.poll_job(), 10000);
+		}
+
 		render_fresh() {
+			this.render_background();
 			const s = this.snapshot || {};
 			const $t = this.$side.find(".scat-fresh-text");
 			const $btn = this.$side.find(".scat-refresh");
@@ -880,7 +899,7 @@ frappe.provide("shopify");
 				frappe.msgprint(__("The Shopify integration is disabled in Shopify Setting."));
 				return;
 			}
-			if (this.job && this.job.status === "running") {
+			if (is_active(this.job)) {
 				frappe.msgprint(__("Another task is still running. Wait for it to finish or stop it."));
 				return;
 			}
@@ -975,12 +994,13 @@ frappe.provide("shopify");
 		poll_job() {
 			clearTimeout(this.job_timer);
 			frappe.call({ method: API + "get_status", args: {} }).then(({ message }) => {
-				const was_running = this.job && this.job.status === "running";
+				const was_running = is_active(this.job);
 				this.job = message.job;
 				this.snapshot = message.snapshot;
+				this.activities = message.activities || [];
 				this.render_job();
 				this.render_fresh();
-				if (this.job && this.job.status === "running") {
+				if (is_active(this.job)) {
 					this.job_timer = setTimeout(() => this.poll_job(), 2500);
 				} else if (was_running) {
 					this.load();
@@ -992,19 +1012,26 @@ frappe.provide("shopify");
 			const job = this.job;
 			const $slot = this.$main.find(".scat-job-slot");
 			const dismissed = this.job_dismissed || store.get("job_dismissed", null);
-			const stale = job && job.status !== "running" && job.finished_at
+			const stale = job && !is_active(job) && job.finished_at
 				&& frappe.datetime.get_diff(frappe.datetime.now_datetime(), job.finished_at) >= 1; // over a day old
-			if (!job || (job.status !== "running" && (dismissed === job.started_at || stale))) {
+			if (!job || (!is_active(job) && (dismissed === job.started_at || stale))) {
 				$slot.empty();
 				return;
 			}
-			const running = job.status === "running";
+			const running = is_active(job);
+			const queued = job.status === "queued";
 			const pct = job.total ? Math.round((job.done / job.total) * 100) : 0;
 			const parts = [__("{0} done", [num(job.ok)])];
 			if (job.partial) parts.push(__("{0} with variants left out", [num(job.partial)]));
 			if (job.skipped) parts.push(__("{0} skipped", [num(job.skipped)]));
 			if (job.failed) parts.push(__("{0} failed", [num(job.failed)]));
-			const head = running
+			// a queued job says what is still running ahead of it on its queue
+			const ahead = (this.activities || []).filter((a) => a.name !== "catalogue_job" && a.queue === job.queue);
+			const head = queued
+				? `<b>${esc(JOB_VERBS[job.kind])}</b> · ${num(job.total)} ${__("products")} · ${ahead.length
+					? esc(__("Waiting for: {0}", [ahead.map((a) => activity_text(a, true)).join(__(", then "))]))
+					: __("Starting…")}`
+				: running
 				? `<b>${esc(JOB_VERBS[job.kind])}</b> · ${__("{0} of {1}", [num(job.done), num(job.total)])}`
 				: job.status === "finished"
 				? `<b>${esc(JOB_VERBS[job.kind])}: ${__("finished")}</b>`
@@ -1013,9 +1040,9 @@ frappe.provide("shopify");
 			$slot.html(`
 				<div class="scat-job ${running ? "" : job.status === "finished" ? "is-done" : "is-stopped"}" role="status">
 					<div class="scat-job-row">
-						<div class="scat-job-text">${head} · ${parts.join(" · ")}
+						<div class="scat-job-text">${head}${queued ? "" : " · " + parts.join(" · ")}
 							${job.stopped_reason ? `<div class="scat-sub is-warn">${esc(job.stopped_reason)}</div>` : ""}
-							${running && job.current ? `<div class="scat-sub">${esc(job.current)}</div>` : ""}</div>
+							${running && !queued && job.current ? `<div class="scat-sub">${esc(job.current)}</div>` : ""}</div>
 						${problems.length ? `<button class="scat-btn is-sm is-quiet scat-job-more">${this.job_open ? __("Hide details") : __("Details ({0})", [num(problems.length)])}</button>` : ""}
 						${running ? `<button class="scat-btn is-sm scat-job-stop">${__("Stop")}</button>`
 							: `<button class="scat-btn is-sm is-icon is-quiet scat-job-close" aria-label="${__("Dismiss")}">${icon("close")}</button>`}

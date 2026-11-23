@@ -82,10 +82,15 @@ def sync_status_by_stock() -> dict:
 		return stats
 	frappe.set_user("Administrator")
 	to_draft, to_activate = plan_status_changes(setting)
-	for product_id in to_draft:
-		_set_status(product_id, draft=True, stats=stats)
-	for product_id in to_activate:
-		_set_status(product_id, draft=False, stats=stats)
+	from frappe import _
+
+	from ecommerce_integrations.shopify.activity import Tracker
+
+	work = [(p, True) for p in to_draft] + [(p, False) for p in to_activate]
+	with Tracker("stock_status", _("No-stock status update"), total=len(work)) as tracker:
+		for done, (product_id, draft) in enumerate(work, 1):
+			_set_status(product_id, draft=draft, stats=stats)
+			tracker.step(done)
 	return stats
 
 

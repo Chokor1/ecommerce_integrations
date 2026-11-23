@@ -2,6 +2,7 @@ import time
 from collections import Counter
 
 import frappe
+from frappe import _
 from frappe.utils import cint, create_batch, now
 from pyactiveresource.connection import ClientError, ResourceNotFound
 from shopify.base import ShopifyResource
@@ -85,35 +86,41 @@ def upload_inventory_data_to_shopify(inventory_levels, warehous_map) -> None:
 		)
 	)
 
-	for inventory_sync_batch in create_batch(inventory_levels, 50):
-		for d in inventory_sync_batch:
-			d.shopify_location_id = warehous_map[d.warehouse]
+	from ecommerce_integrations.shopify.activity import Tracker
 
-			try:
-				inventory_id = _get_inventory_item_id(d, inventory_ids)
+	done = 0
+	with Tracker("stock_sync", _("Stock sync to Shopify"), total=len(inventory_levels)) as tracker:
+		for inventory_sync_batch in create_batch(inventory_levels, 50):
+			for d in inventory_sync_batch:
+				d.shopify_location_id = warehous_map[d.warehouse]
 
-				_call_shopify(
-					InventoryLevel.set,
-					location_id=d.shopify_location_id,
-					inventory_item_id=inventory_id,
-					# shopify doesn't support fractional quantity
-					available=0
-					if d.item_code in disabled_items
-					else cint(d.actual_qty) - cint(d.reserved_qty),
-				)
-				update_inventory_sync_status(d.ecom_item, time=synced_on)
-				d.status = "Success"
-			except ResourceNotFound:
-				# Variant or location is deleted, mark as last synced and ignore.
-				update_inventory_sync_status(d.ecom_item, time=synced_on)
-				d.status = "Not Found"
-			except Exception as e:
-				d.status = "Failed"
-				d.failure_reason = str(e)
+				try:
+					inventory_id = _get_inventory_item_id(d, inventory_ids)
 
-			frappe.db.commit()
+					_call_shopify(
+						InventoryLevel.set,
+						location_id=d.shopify_location_id,
+						inventory_item_id=inventory_id,
+						# shopify doesn't support fractional quantity
+						available=0
+						if d.item_code in disabled_items
+						else cint(d.actual_qty) - cint(d.reserved_qty),
+					)
+					update_inventory_sync_status(d.ecom_item, time=synced_on)
+					d.status = "Success"
+				except ResourceNotFound:
+					# Variant or location is deleted, mark as last synced and ignore.
+					update_inventory_sync_status(d.ecom_item, time=synced_on)
+					d.status = "Not Found"
+				except Exception as e:
+					d.status = "Failed"
+					d.failure_reason = str(e)
 
-		_log_inventory_update_status(inventory_sync_batch)
+				frappe.db.commit()
+				done += 1
+				tracker.step(done)
+
+			_log_inventory_update_status(inventory_sync_batch)
 
 
 def _get_inventory_item_id(d, inventory_ids: dict) -> str:

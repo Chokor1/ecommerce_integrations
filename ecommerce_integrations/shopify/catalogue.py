@@ -372,6 +372,8 @@ def _add_store_stock(rows) -> None:
 def get_meta():
 	"""Filter options and page facts, read once when the page opens."""
 	_check_access()
+	from ecommerce_integrations.shopify import activity
+
 	setting = _setting()
 	cache = frappe.cache()
 
@@ -399,6 +401,7 @@ def get_meta():
 		price_sync=_price_sync_state(setting),
 		snapshot=_snapshot_state(),
 		job=_get_job(),
+		activities=activity.current(),
 	)
 
 
@@ -610,14 +613,19 @@ def refresh_shopify_snapshot() -> None:
 
 @temp_shopify_session
 def _fetch_snapshot():
+	from ecommerce_integrations.shopify.activity import Tracker
+
 	seen = set()
 	fields = "id,title,handle,status,published_at,product_type,vendor,updated_at,variants,image,tags"  # variants carry price
-	for page in PaginatedIterator(Product.find(limit=250, fields=fields)):
-		rows = [_snapshot_row(p.to_dict()) for p in page]
-		_upsert_snapshot(rows)
-		frappe.db.commit()
-		seen.update(r["product_id"] for r in rows)
-		time.sleep(0.5)
+	# the total is last time's count: an estimate
+	with Tracker("refresh", _("Reading Shopify"), total=frappe.db.count(SNAPSHOT) or None, approx=True) as tracker:
+		for page in PaginatedIterator(Product.find(limit=250, fields=fields)):
+			rows = [_snapshot_row(p.to_dict()) for p in page]
+			_upsert_snapshot(rows)
+			frappe.db.commit()
+			seen.update(r["product_id"] for r in rows)
+			tracker.step(len(seen), force=True)
+			time.sleep(0.5)
 	return seen
 
 
@@ -627,7 +635,7 @@ def start_refresh():
 	if not _is_queued(REFRESH_JOB_NAME):
 		frappe.enqueue(
 			"ecommerce_integrations.shopify.catalogue.refresh_shopify_snapshot",
-			queue="long",
+			queue=_catalogue_queue(),
 			timeout=1800,
 			job_name=REFRESH_JOB_NAME,
 		)
@@ -637,14 +645,46 @@ def start_refresh():
 @frappe.whitelist()
 def get_status():
 	_check_access()
-	return {"job": _get_job(), "snapshot": _snapshot_state()}
+	from ecommerce_integrations.shopify import activity
+
+	return {"job": _get_job(), "snapshot": _snapshot_state(), "activities": activity.current()}
+
+
+CATALOGUE_QUEUE = "shopify"
+JOB_LABELS = {
+	"send": "Sending to Shopify",
+	"publish": "Publishing",
+	"import": "Importing from Shopify",
+	"prices": "Updating prices",
+}
+
+
+def _queues() -> list:
+	"""Queues Shopify work can be on: long, plus the Catalogue's own if set up."""
+	return ["long"] + ([CATALOGUE_QUEUE] if CATALOGUE_QUEUE in (frappe.get_conf().get("workers") or {}) else [])
+
+
+def _catalogue_queue() -> str:
+	"""Catalogue actions run on their own queue ("shopify": a worker set up via
+	common_site_config "workers" + bench setup supervisor) so they don't wait
+	behind the stock sync or the no-stock update on "long". Falls back to "long" when no worker listens to it, so a
+	job can never sit in a queue nobody serves."""
+	if CATALOGUE_QUEUE in _queues():
+		try:
+			from frappe.utils.background_jobs import get_queue, get_workers
+
+			if get_workers(get_queue(CATALOGUE_QUEUE)):
+				return CATALOGUE_QUEUE
+		except Exception:
+			pass
+	return "long"
 
 
 def _is_queued(job_name: str) -> bool:
 	from frappe.utils.background_jobs import get_jobs
 
 	site = frappe.local.site
-	return job_name in get_jobs(site=site, queue="long", key="job_name").get(site, [])
+	return job_name in get_jobs(site=site, queue=_queues(), key="job_name").get(site, [])
 
 
 # ---------------------------------------------------------------------------
@@ -654,7 +694,7 @@ def _is_queued(job_name: str) -> bool:
 
 def _get_job():
 	job = frappe.cache().get_value(JOB_KEY)
-	if job and job.get("status") == "running" and not _is_queued(JOB_NAME):
+	if job and job.get("status") in ("queued", "running") and not _is_queued(JOB_NAME):
 		# the worker died or was restarted mid-run
 		job["status"] = "stopped"
 		frappe.cache().set_value(JOB_KEY, job)
@@ -689,14 +729,17 @@ def _resolve_targets(item_codes, bucket, filters, key="item_code"):
 
 def _start_job(kind: str, targets: list):
 	job = _get_job()
-	if job and job.get("status") == "running":
+	if job and job.get("status") in ("queued", "running"):
 		frappe.throw(_("Another Shopify Catalogue task is still running."))
 	if not targets:
 		frappe.throw(_("Nothing to do: no products match."))
 
+	queue = _catalogue_queue()
 	job = {
 		"kind": kind,
-		"status": "running",
+		# "queued" until a worker picks it up: the page then says what it waits for
+		"status": "queued",
+		"queue": queue,
 		"total": len(targets),
 		"done": 0,
 		"ok": 0,
@@ -712,7 +755,7 @@ def _start_job(kind: str, targets: list):
 	frappe.cache().set_value(JOB_KEY, job)
 	frappe.enqueue(
 		"ecommerce_integrations.shopify.catalogue.run_job",
-		queue="long",
+		queue=queue,
 		timeout=6 * 3600,
 		job_name=JOB_NAME,
 		kind=kind,
@@ -798,7 +841,7 @@ def update_prices(item_codes=None, bucket=None, filters=None):
 def stop_job():
 	_check_access()
 	job = _get_job()
-	if job and job.get("status") == "running":
+	if job and job.get("status") in ("queued", "running"):
 		job["stop"] = True
 		frappe.cache().set_value(JOB_KEY, job)
 	return job
@@ -819,6 +862,12 @@ def run_job(kind: str, targets: list):
 	# separate permissions on Item / Ecommerce Item. The job records who asked.
 	frappe.set_user("Administrator")
 	frappe.flags.in_shopify_item_upload = True  # outages are reported here, not logged per call
+	from ecommerce_integrations.shopify import activity
+
+	job = cache.get_value(JOB_KEY) or {}
+	job.update({"status": "running", "running_since": now()})
+	cache.set_value(JOB_KEY, job)
+	activity.start("catalogue_job", _(JOB_LABELS.get(kind, kind)), total=len(targets), queue=job.get("queue", "long"))
 
 	for target in targets:
 		job = cache.get_value(JOB_KEY) or {}
@@ -851,6 +900,7 @@ def run_job(kind: str, targets: list):
 		job = cache.get_value(JOB_KEY) or job
 		_record(job, target, outcome, note)
 		cache.set_value(JOB_KEY, job)
+		activity.progress("catalogue_job", job["done"])
 		if kind != "prices":  # price pushes pace themselves on Shopify's call-limit header
 			time.sleep(0.5)  # Shopify REST allows about 2 calls per second
 	else:
@@ -858,6 +908,7 @@ def run_job(kind: str, targets: list):
 		job["status"] = "finished"
 
 	frappe.flags.in_shopify_item_upload = False
+	activity.finish("catalogue_job")
 	job["current"] = None
 	job["finished_at"] = now()
 	cache.set_value(JOB_KEY, job)
