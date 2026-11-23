@@ -317,6 +317,16 @@ class ShopifyUploadError(Exception):
 	"""Shopify refused to save the product (validation errors)."""
 
 
+class VariantDataError(ShopifyUploadError):
+	"""The item's own data can't make a valid Shopify variant (an attribute
+	value missing, two variants with the same options...). Shopify is not
+	called and nothing is retried: it needs a fix in ISOFT ERP first."""
+
+
+MAX_VARIANTS = 100  # Shopify REST limit per product
+MAX_OPTIONS = 3  # Shopify options per product
+
+
 def upload_erpnext_item(doc, method=None):
 	"""This hook is called when inserting new or updating existing `Item`.
 
@@ -347,6 +357,15 @@ def upload_erpnext_item(doc, method=None):
 	try:
 		uploaded = _upload_erpnext_item(
 			doc, sync_collections=_collections_changed(doc), push_stock=disabled_changed
+		)
+	except VariantDataError as e:
+		# the item's own data: retrying can't help until it is fixed and saved again
+		frappe.clear_last_message()
+		_close_item_retry(doc.name, _short_error(e), status="Invalid")
+		msgprint(
+			_("Saved, but not sent to Shopify: {0}").format(frappe.utils.escape_html(_short_error(e))),
+			title=_("Shopify"),
+			indicator="orange",
 		)
 	except Exception as e:
 		if _is_database_error(e):
@@ -444,6 +463,7 @@ def _upload_erpnext_item(doc, sync_collections=True, push_stock=False):
 
 	if item.variant_of:
 		template_item = frappe.get_doc("Item", item.variant_of)
+		_check_variant_before_upload(item, template_item)
 
 	product_id = frappe.db.get_value(
 		"Ecommerce Item",
@@ -633,7 +653,38 @@ def _sync_variant_availability(product: Product, item, setting, push_stock: bool
 
 def _save_product(product: Product) -> None:
 	if not product.save():
-		raise ShopifyUploadError(", ".join(product.errors.full_messages()) or "Unknown error")
+		messages = product.errors.full_messages() or ["Unknown error"]
+		raise ShopifyUploadError(", ".join(_explain_shopify_error(product, m) for m in messages))
+
+
+def _explain_shopify_error(product: Product, message: str) -> str:
+	"""Shopify's "The variant 'Red / XL' already exists." names no SKU and
+	sounds like nothing is wrong here. Say what clashes and where to fix it."""
+	import re
+
+	found = re.search(r"variant '(.+)' already exists", cstr(message), re.I)
+	if not found:
+		return message
+	values = [v.strip() for v in found.group(1).split(" / ")]
+	names = [cstr(o.get("name") if isinstance(o, dict) else getattr(o, "name", "")) for o in (product.options or [])]
+	combination = ", ".join(
+		f"{names[i] if i < len(names) and names[i] else _('Option {0}').format(i + 1)}={v}" for i, v in enumerate(values)
+	)
+	skus = [
+		cstr(getattr(v, "sku", None) or (v.get("sku") if isinstance(v, dict) else ""))
+		for v in (product.variants or [])
+		if [cstr(getattr(v, f"option{i}", None) or (v.get(f"option{i}") if isinstance(v, dict) else "")).strip() for i in range(1, len(values) + 1)]
+		== values
+	]
+	skus = [s for s in skus if s]
+	title = cstr(getattr(product, "title", ""))
+	return _(
+		"Shopify already has a variant with {0} on this product{1}{2}. Check the variant's attributes in ISOFT ERP or remove the duplicate in Shopify."
+	).format(
+		combination,
+		f" \"{title}\"" if title else "",
+		" (" + _("SKU {0}").format(", ".join(skus)) + ")" if skus else "",
+	)
 
 
 def _insert_ecommerce_item(erpnext_item, product: Product, variant: Optional[Variant] = None, sku=None):
@@ -698,11 +749,11 @@ def _queue_item_retry(item_code: str, error: Exception) -> None:
 	log.save(ignore_permissions=True)
 
 
-def _close_item_retry(item_code: str, message: str) -> None:
+def _close_item_retry(item_code: str, message: str, status="Success") -> None:
 	name = _get_open_retry(item_code)
 	if name:
 		frappe.db.set_value(
-			"Ecommerce Integration Log", name, {"status": "Success", "message": message, "traceback": ""}
+			"Ecommerce Integration Log", name, {"status": status, "message": message, "traceback": ""}
 		)
 
 
@@ -737,6 +788,13 @@ def retry_item_upload(payload, request_id=None):
 	frappe.flags.in_shopify_item_upload = True
 	try:
 		_upload_erpnext_item(frappe.get_doc("Item", item_code))
+	except VariantDataError as e:
+		frappe.clear_last_message()
+		if log:
+			log.db_set({"status": "Invalid", "message": _short_error(e), "traceback": ""})
+		frappe.db.commit()
+		frappe.flags.in_shopify_item_upload = False
+		return True
 	except Exception as e:
 		# Keep a product link saved before the failure, so the next try
 		# updates that product instead of creating a duplicate.
@@ -847,104 +905,116 @@ def _short_error(error: Exception) -> str:
 	return text if len(text) <= 300 else text[:300] + "…"
 
 
-def _get_variant_attribute_value(item, attribute_name, index):
-	"""Safely get variant attribute value, handling cases where variant doesn't have all template attributes."""
-	try:
-		# First try to find the attribute by name in the item's attributes
-		for attr in item.attributes:
-			if attr.attribute == attribute_name:
-				return attr.attribute_value
-		
-		# If not found by name, try by index (fallback for backward compatibility)
-		if index < len(item.attributes):
-			return item.attributes[index].attribute_value
-		
-		# If still not found, return None (will be handled as empty option)
-		return None
-	except (IndexError, AttributeError):
-		return None
+def _template_attributes(template_item) -> list:
+	"""The template's attributes that become Shopify options (first 3)."""
+	return [a.attribute for a in template_item.attributes[:MAX_OPTIONS] if a.attribute]
+
+
+def _variant_attribute_values(item_names) -> dict:
+	"""{variant: {attribute: value}} from the variants' own attribute rows
+	(database). Not to be confused with _attribute_values(doc) above."""
+	values = {name: {} for name in item_names}
+	if item_names:
+		for row in frappe.get_all(
+			"Item Variant Attribute",
+			filters={"parent": ["in", list(item_names)], "parenttype": "Item"},
+			fields=["parent", "attribute", "attribute_value"],
+		):
+			value = cstr(row.attribute_value).strip()
+			if value:
+				values.setdefault(row.parent, {})[row.attribute] = value
+	return values
+
+
+def _combination_text(attributes, values) -> str:
+	return ", ".join(f"{a}={values.get(a, '')}" for a in attributes)
+
 
 def _map_variant_attributes_to_options(item, template_item):
-	"""Map variant attributes to Shopify option structure, handling missing attributes intelligently."""
-	variant_attributes = {}
-	
-	# Create a mapping of attribute names to their values for this variant
-	variant_attr_map = {}
-	for attr in item.attributes:
-		variant_attr_map[attr.attribute] = attr.attribute_value
-	
-	# Map each template attribute to the correct option position
-	for i, template_attr in enumerate(template_item.attributes):
-		option_key = f"option{i+1}"
-		attr_name = template_attr.attribute
-		
-		# First try to get the value from this variant
-		if attr_name in variant_attr_map and variant_attr_map[attr_name]:
-			variant_attributes[option_key] = variant_attr_map[attr_name]
-		else:
-			# If not found, try to get default from other variants
-			default_value = _get_default_attribute_value_from_template(template_item, attr_name, i)
-			if default_value:
-				variant_attributes[option_key] = default_value
-			else:
-				# Last resort: use the first available value from the attribute definition
-				try:
-					attr_values = frappe.db.get_all(
-						"Item Attribute Value", 
-						{"parent": attr_name}, 
-						pluck="attribute_value"
-					)
-					if attr_values:
-						variant_attributes[option_key] = attr_values[0]
-					else:
-						# If still no value, use a generic fallback
-						variant_attributes[option_key] = f"Default {attr_name}"
-				except Exception:
-					variant_attributes[option_key] = f"Default {attr_name}"
-	
-	return variant_attributes
+	"""{option1..3: value} from the variant's own attribute values. A missing
+	value is never guessed (copying a sibling's size made two variants
+	identical and Shopify rejected the whole product): it is an error."""
+	attributes = _template_attributes(template_item)
+	values = {a.attribute: cstr(a.attribute_value).strip() for a in item.attributes if a.attribute}
+	missing = [a for a in attributes if not values.get(a)]
+	if missing:
+		raise VariantDataError(_missing_message(item.name, missing))
+	return {f"option{i + 1}": values[a] for i, a in enumerate(attributes)}
 
-def _get_default_attribute_value_from_template(template_item, attribute_name, index):
-	"""Get a default attribute value from other variants of the same template."""
-	try:
-		# Get all variants of this template
-		variants = frappe.get_all(
-			"Item",
-			filters={"variant_of": template_item.name},
-			fields=["name"]
+
+def _missing_message(item_code, missing) -> str:
+	return _("Variant {0} has no {1}.").format(item_code, _(" and ").join(missing))
+
+
+def validate_variants_for_shopify(template_item, variant_names):
+	"""Check variants before anything is sent to Shopify.
+
+	Returns frappe._dict(valid=[names], problems={name: {"short", "message"}},
+	product_problem=None|message). Catches a missing attribute value and two
+	variants with the same option combination inside ISOFT ERP."""
+	result = frappe._dict(valid=[], problems={}, product_problem=None)
+	if len(template_item.attributes) > MAX_OPTIONS:
+		result.product_problem = _("{0} has more than {1} attributes: Shopify allows {1} options.").format(
+			template_item.name, MAX_OPTIONS
 		)
-		
-		# Look for the first variant that has this attribute
-		for variant in variants:
-			try:
-				variant_doc = frappe.get_doc("Item", variant.name)
-				if variant_doc.attributes:
-					# Find the attribute by name
-					for attr in variant_doc.attributes:
-						if attr.attribute == attribute_name:
-							return attr.attribute_value
-					
-					# Fallback: try by index
-					if index < len(variant_doc.attributes):
-						return variant_doc.attributes[index].attribute_value
-			except Exception:
-				continue
-		
-		# If no variant has this attribute, try to get a default from the attribute values
-		try:
-			attr_values = frappe.db.get_all(
-				"Item Attribute Value", 
-				{"parent": attribute_name}, 
-				pluck="attribute_value"
-			)
-			if attr_values:
-				return attr_values[0]  # Return the first available value
-		except Exception:
-			pass
-		
-		return None
-	except (Exception, AttributeError):
-		return None
+		return result
+
+	attributes = _template_attributes(template_item)
+	values = _variant_attribute_values(variant_names)
+	by_combination = {}
+	for name in variant_names:
+		own = values.get(name, {})
+		missing = [a for a in attributes if not own.get(a)]
+		if missing:
+			result.problems[name] = {
+				"short": _("no {0}").format(_(" and ").join(missing)),
+				"message": _missing_message(name, missing),
+			}
+			continue
+		key = tuple(own[a].lower() for a in attributes)
+		by_combination.setdefault(key, []).append(name)
+
+	for names in by_combination.values():
+		if len(names) < 2:
+			continue
+		combination = _combination_text(attributes, values[names[0]])
+		listed = ", ".join(names[:-1]) + " " + _("and") + " " + names[-1]
+		message = (
+			_("Variants {0} both have {1}.") if len(names) == 2 else _("Variants {0} all have {1}.")
+		).format(listed, combination)
+		for name in names:
+			others = [n for n in names if n != name]
+			result.problems[name] = {"short": _("same as {0}").format(", ".join(others)), "message": message}
+
+	result.valid = [n for n in variant_names if n not in result.problems]
+	if len(result.valid) > MAX_VARIANTS:
+		result.product_problem = _("{0} variants: Shopify allows {1} per product.").format(
+			len(result.valid), MAX_VARIANTS
+		)
+	return result
+
+
+def summarize(lines, limit=3) -> str:
+	"""First `limit` lines, then "+N more"."""
+	lines = [l for l in lines if l]
+	text = " · ".join(lines[:limit])
+	if len(lines) > limit:
+		text += " · " + _("+{0} more").format(len(lines) - limit)
+	return text
+
+
+def _check_variant_before_upload(item, template_item) -> None:
+	"""The saved variant itself: its attributes and no enabled sibling with the
+	same options. Raises VariantDataError before Shopify is called."""
+	siblings = frappe.get_all(
+		"Item", filters={"variant_of": template_item.name, "disabled": 0, "name": ["!=", item.name]}, pluck="name"
+	)
+	check = validate_variants_for_shopify(template_item, [item.name] + siblings)
+	if check.product_problem:
+		raise VariantDataError(check.product_problem)
+	problem = check.problems.get(item.name)
+	if problem:
+		raise VariantDataError(problem["message"])
 
 
 def add_or_update_variant(new_variant: Variant, variants: List[Variant]):

@@ -65,6 +65,11 @@ def run_inventory_upload() -> None:
 	if inventory_levels:
 		upload_inventory_data_to_shopify(inventory_levels, warehous_map)
 
+	# Draft / reactivate products by stock (Shopify Setting option)
+	from ecommerce_integrations.shopify.stock_status import queue_stock_status
+
+	queue_stock_status()
+
 
 @temp_shopify_session
 def upload_inventory_data_to_shopify(inventory_levels, warehous_map) -> None:
@@ -158,7 +163,10 @@ def _retry_after(response) -> float:
 def _pace() -> None:
 	"""Shopify REST: a bucket of 40 calls that empties at 2 per second. The
 	"X-Shopify-Shop-Api-Call-Limit: used/size" header says how full it is."""
-	response = getattr(ShopifyResource.connection, "response", None)
+	try:
+		response = getattr(ShopifyResource.connection, "response", None)
+	except Exception:  # no session open (tests, or a caller outside one)
+		return
 	limit = _header(getattr(response, "headers", None), "X-Shopify-Shop-Api-Call-Limit")
 	try:
 		used, size = (int(x) for x in str(limit).split("/"))

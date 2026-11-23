@@ -157,49 +157,130 @@ def sellable_items(product_codes) -> list:
 # ---------------------------------------------------------------------------
 
 
+def plan_prices(item_codes, setting=None) -> list:
+	"""Per item: today's price-list price (`new`), the stored Shopify price
+	(`old`) and what Shopify shows (`shopify`, from the hourly copy; None when
+	unknown). `field_changed`: the stored price is out of date.
+	`shopify_differs`: Shopify shows another price than the one we want."""
+	setting = setting or _setting()
+	prices = compute_prices(item_codes, setting)
+	links = _links([code for code, p in prices.items() if p["new"] is not None])
+	shown = _shopify_prices(links)
+	plan = []
+	for code, p in prices.items():
+		row = frappe._dict(p, item_code=code, linked=code in links, shopify=shown.get(code))
+		row.field_changed = p["new"] is not None and p["new"] != p["old"]
+		row.shopify_differs = bool(
+			p["new"] is not None and row.linked and row.shopify is not None and abs(flt(row.shopify) - p["new"]) >= 0.5
+		)
+		row.link = links.get(code)
+		plan.append(row)
+	return plan
+
+
 def apply_prices(item_codes, setting=None) -> dict:
-	"""Store changed prices and send them to Shopify. Returns counts."""
+	"""Store changed prices and send them to Shopify, also when only Shopify
+	shows another price (changed there by hand, or an older push failed)."""
 	from ecommerce_integrations.shopify.product import _is_shop_wide_error, _queue_item_retry
 
 	setting = setting or _setting()
-	stats = {"changed": 0, "unchanged": 0, "no_price": 0, "sent": 0, "failed": 0}
-	prices = compute_prices(item_codes, setting)
-	variants = _variant_ids([code for code, p in prices.items() if p["new"] is not None and p["new"] != p["old"]])
-
-	for code, p in prices.items():
-		if p["new"] is None:
+	stats = {"changed": 0, "unchanged": 0, "no_price": 0, "sent": 0, "failed": 0, "shopify_fixed": 0}
+	for row in plan_prices(item_codes, setting):
+		if row.new is None:
 			stats["no_price"] += 1
 			continue
-		if p["new"] == p["old"]:
+		if not row.field_changed and not row.shopify_differs:
 			stats["unchanged"] += 1
 			continue
-		frappe.db.set_value("Item", code, ITEM_SELLING_RATE_FIELD, p["new"], update_modified=False)
-		stats["changed"] += 1
-		variant_id = variants.get(code)
-		if variant_id and setting.is_enabled():
+		if row.field_changed:
+			frappe.db.set_value("Item", row.item_code, ITEM_SELLING_RATE_FIELD, row.new, update_modified=False)
+			stats["changed"] += 1
+		if row.link and setting.is_enabled():
+			product_id, variant_id = row.link
 			try:
-				_push_price(variant_id, p["new"])
+				_push_price(variant_id, row.new)
+				_remember_price(product_id, variant_id, row.new)
 				stats["sent"] += 1
+				if not row.field_changed:
+					stats["shopify_fixed"] += 1
 			except Exception as e:
 				if _is_shop_wide_error(e):
 					raise
 				stats["failed"] += 1
-				_queue_item_retry(code, e)  # the 30-minute retry sends the whole item
+				_queue_item_retry(row.item_code, e)  # the 30-minute retry sends the whole item
 		frappe.db.commit()
 	return stats
 
 
-def _variant_ids(item_codes) -> dict:
+def _links(item_codes) -> dict:
+	"""{item_code: (shopify product id, variant id)} for linked items."""
 	if not item_codes:
 		return {}
 	return {
-		e.erpnext_item_code: e.variant_id
+		e.erpnext_item_code: (e.integration_item_code, e.variant_id)
 		for e in frappe.get_all(
 			"Ecommerce Item",
-			filters={"integration": MODULE_NAME, "erpnext_item_code": ["in", item_codes], "variant_id": ["is", "set"]},
-			fields=["erpnext_item_code", "variant_id"],
+			filters={"integration": MODULE_NAME, "erpnext_item_code": ["in", list(item_codes)], "variant_id": ["is", "set"]},
+			fields=["erpnext_item_code", "integration_item_code", "variant_id"],
 		)
 	}
+
+
+def _variant_ids(item_codes) -> dict:
+	return {code: link[1] for code, link in _links(item_codes).items()}
+
+
+def _shopify_prices(links) -> dict:
+	"""{item_code: price Shopify shows} from the Shopify Catalogue copy."""
+	import json
+
+	products = {link[0] for link in links.values()}
+	if not products:
+		return {}
+	copies = {
+		name: json.loads(prices or "{}")
+		for name, prices in frappe.db.sql(
+			"select name, variant_prices from `tabShopify Catalogue Product` where name in %s", (tuple(products),)
+		)
+	}
+	out = {}
+	for code, (product_id, variant_id) in links.items():
+		price = copies.get(product_id, {}).get(str(variant_id))
+		if price is not None:
+			out[code] = flt(price)
+	return out
+
+
+def _remember_price(product_id, variant_id, price) -> None:
+	"""Keep the copy in step after a push, so the next run doesn't push again."""
+	frappe.db.sql(
+		"""update `tabShopify Catalogue Product`
+		set variant_prices = json_set(ifnull(variant_prices, '{}'), concat('$."', %s, '"'), %s)
+		where name = %s""",
+		(str(variant_id), flt(price), product_id),
+	)
+
+
+def reconcile_all_prices() -> None:
+	"""Daily: every item with a price in the list or in Shopify is checked, so
+	prices that drifted before the automatic update existed (or were changed in
+	Shopify by hand) are corrected too."""
+	setting = _setting()
+	if not is_enabled(setting):
+		return
+	frappe.set_user("Administrator")
+	codes = frappe.db.sql_list(
+		"""select i.name from tabItem i
+		where i.has_variants = 0 and (
+			exists (select 1 from `tabItem Price` ip where ip.item_code in (i.name, ifnull(i.variant_of, ''))
+				and ip.price_list = %(pl)s and ip.selling = 1)
+			or exists (select 1 from `tabEcommerce Item` e where e.erpnext_item_code = i.name
+				and e.integration = %(integration)s)
+		)""",
+		{"pl": setting.shopify_price_list, "integration": MODULE_NAME},
+	)
+	for i in range(0, len(codes), CHUNK):
+		apply_prices(codes[i : i + CHUNK], setting)
 
 
 def _push_price(variant_id, price) -> None:

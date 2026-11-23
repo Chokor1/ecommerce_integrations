@@ -52,6 +52,8 @@ BUCKETS = {
 	"not_published": "p.product_id is not null and p.shopify_status is not null"
 	" and (p.shopify_status <> 'active' or p.published = 0)",
 	"no_stock": "p.product_id is not null and p.stock <= 0 and p.shopify_status = 'active'",
+	"price_diff": "p.product_id is not null and p.price_diffs > 0",
+	"needs_fix": "p.needs_fix = 1",
 }
 
 # Column sorting: "<column>_<asc|desc>". Ties fall back to the name.
@@ -87,6 +89,13 @@ def _order_by(sort: str, shopify_only=False) -> str:
 
 class SkipProduct(Exception):
 	"""The product can't be sent as it is (no price, disabled...): report, go on."""
+
+
+class Note(str):
+	"""A job result that went through but has something to report (variants
+	left out): counted as done and listed under the job's Details."""
+
+	warn = True
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +140,10 @@ def _product_sql() -> str:
 			if(i.has_variants, vs.max_rate, nullif({rate_i}, 0)) as max_rate,
 			lk.integration_item_code as product_id,
 			sp.status as shopify_status, ifnull(sp.published, 0) as published,
-			sp.image as shopify_image, sp.title as shopify_title,
+			sp.image as shopify_image, sp.title as shopify_title, sp.tags as shopify_tags,
+			if(i.has_variants, ifnull(vs.price_diffs, 0),
+				if(lk.name is not null and json_value(sp.variant_prices, concat('$."', lk.variant_id, '"')) is not null and abs(json_value(sp.variant_prices, concat('$."', lk.variant_id, '"')) - {rate_i}) >= 1, 1, 0)) as price_diffs,
+			if(i.name in %(needs_fix)s, 1, 0) as needs_fix,
 			ifnull(rt.pending, 0) as pending
 		from tabItem i
 		left join (
@@ -150,10 +162,13 @@ def _product_sql() -> str:
 				sum(v.disabled = 0 and e.name is null) as unlinked,
 				sum(v.disabled = 0 and e.name is null and {rate_v} > 0) as missing_priced,
 				min(if(v.disabled = 0, nullif({rate_v}, 0), null)) as min_rate,
-				max(if(v.disabled = 0, nullif({rate_v}, 0), null)) as max_rate
+				max(if(v.disabled = 0, nullif({rate_v}, 0), null)) as max_rate,
+				sum(v.disabled = 0 and e.name is not null and json_value(spv.variant_prices, concat('$."', e.variant_id, '"')) is not null
+					and abs(json_value(spv.variant_prices, concat('$."', e.variant_id, '"')) - {rate_v}) >= 1) as price_diffs
 			from tabItem v
 			left join `tabEcommerce Item` e
 				on e.erpnext_item_code = v.name and e.integration = '{MODULE_NAME}'
+			left join `tab{SNAPSHOT}` spv on spv.name = e.integration_item_code
 			left join (
 				select item_code, sum(actual_qty) as stock from tabBin
 				where warehouse in %(warehouses)s group by item_code
@@ -175,6 +190,50 @@ def _product_sql() -> str:
 	"""
 
 
+NEEDS_FIX_KEY = "shopify_catalogue:needs_fix"
+
+
+def needs_data_fix() -> dict:
+	"""{template: variants with a problem}: an enabled variant missing a value
+	for one of the template's first 3 attributes, or sharing its whole option
+	combination with another enabled variant. Cached 10 minutes (about a
+	second of work on a large catalogue)."""
+	cached = frappe.cache().get_value(NEEDS_FIX_KEY, expires=True)
+	if cached is not None:
+		return cached
+
+	attrs = """
+		from tabItem v
+		join `tabItem Variant Attribute` ta
+			on ta.parent = v.variant_of and ta.parenttype = 'Item' and ta.idx <= 3
+		left join `tabItem Variant Attribute` va
+			on va.parent = v.name and va.parenttype = 'Item' and va.attribute = ta.attribute
+		where v.disabled = 0 and ifnull(v.variant_of, '') <> ''"""
+	result = {}
+	for template, count in frappe.db.sql(
+		f"""select variant_of, count(*) from (
+			select v.name, v.variant_of {attrs}
+			group by v.name, v.variant_of
+			having count(*) > count(nullif(trim(va.attribute_value), ''))
+		) x group by variant_of"""
+	):
+		result[template] = cint(count)
+	for template, count in frappe.db.sql(
+		f"""select variant_of, sum(n) from (
+			select variant_of, combo, count(*) as n from (
+				select v.name, v.variant_of,
+					group_concat(lower(trim(ifnull(va.attribute_value, ''))) order by ta.idx separator '|') as combo,
+					count(*) = count(nullif(trim(va.attribute_value), '')) as complete
+				{attrs}
+				group by v.name, v.variant_of
+			) c where complete group by variant_of, combo having count(*) > 1
+		) d group by variant_of"""
+	):
+		result[template] = result.get(template, 0) + cint(count)
+	frappe.cache().set_value(NEEDS_FIX_KEY, result, expires_in_sec=600)
+	return result
+
+
 def _setting():
 	return frappe.get_cached_doc(SETTING_DOCTYPE)
 
@@ -193,7 +252,11 @@ def _context(filters: dict):
 	mapping = _mapping()
 	store = filters.get("store")
 	warehouses = [store] if store in mapping else list(mapping)
-	values = {"warehouses": tuple(warehouses) or ("",), "retry_method": RETRY_METHOD}
+	values = {
+		"warehouses": tuple(warehouses) or ("",),
+		"retry_method": RETRY_METHOD,
+		"needs_fix": tuple(needs_data_fix()) or ("",),
+	}
 
 	conds = []
 	if filters.get("search"):
@@ -413,6 +476,19 @@ def get_product_detail(item_code):
 				fields=["item_code", "warehouse", "actual_qty"],
 			):
 				stock.setdefault(b.item_code, {})[b.warehouse] = flt(b.actual_qty)
+		from ecommerce_integrations.shopify.product import validate_variants_for_shopify
+
+		problems = {}
+		if item.has_variants:
+			enabled = [n for n in names if not cint((info.get(n) or {}).get("disabled"))]
+			problems = validate_variants_for_shopify(frappe.get_doc("Item", item_code), enabled).problems
+		# what Shopify shows for each linked variant (from the hourly copy)
+		shop_prices, snapshots = {}, {}
+		for link in links.values():
+			product = link.integration_item_code
+			if product not in snapshots:
+				snapshots[product] = json.loads(frappe.db.get_value(SNAPSHOT, product, "variant_prices") or "{}")
+			shop_prices[link.erpnext_item_code] = snapshots[product].get(cstr(link.variant_id))
 		pending = {
 			json.loads(l.request_data or "{}").get("item_code"): l.message
 			for l in frappe.get_all(
@@ -433,6 +509,8 @@ def get_product_detail(item_code):
 					"stores": [{"store": mapping[w], "qty": stock.get(name, {}).get(w, 0)} for w in mapping],
 					"in_shopify": name in links,
 					"pending": pending.get(name),
+					"problem": (problems.get(name) or {}).get("message"),
+					"shopify_price": shop_prices.get(name),
 				}
 			)
 
@@ -461,6 +539,7 @@ SNAPSHOT_COLUMNS = (
 	"skus",
 	"tags",
 	"image",
+	"variant_prices",
 )
 
 
@@ -481,6 +560,7 @@ def _snapshot_row(d: dict) -> dict:
 		"skus": ", ".join(cstr(v.get("sku")) for v in variants if v.get("sku"))[:5000],
 		"tags": cstr(d.get("tags"))[:2000],
 		"image": cstr((d.get("image") or {}).get("src")) or None,
+		"variant_prices": json.dumps({cstr(v.get("id")): flt(v.get("price")) for v in variants if v.get("id")}),
 	}
 
 
@@ -531,7 +611,7 @@ def refresh_shopify_snapshot() -> None:
 @temp_shopify_session
 def _fetch_snapshot():
 	seen = set()
-	fields = "id,title,handle,status,published_at,product_type,vendor,updated_at,variants,image,tags"
+	fields = "id,title,handle,status,published_at,product_type,vendor,updated_at,variants,image,tags"  # variants carry price
 	for page in PaginatedIterator(Product.find(limit=250, fields=fields)):
 		rows = [_snapshot_row(p.to_dict()) for p in page]
 		_upsert_snapshot(rows)
@@ -677,22 +757,31 @@ def preview_prices(item_codes=None, bucket=None, filters=None):
 	from ecommerce_integrations.shopify import pricing
 
 	products = _resolve_targets(item_codes, bucket, filters)
-	items = pricing.sellable_items(products)
-	prices = pricing.compute_prices(items)
-	changes = [(code, p) for code, p in prices.items() if p["new"] is not None and p["new"] != p["old"]]
-	linked = set(pricing._variant_ids([code for code, _p in changes]))
-	changes.sort(key=lambda c: abs(c[1]["new"] - c[1]["old"]), reverse=True)
-	names = dict(frappe.get_all("Item", filters={"name": ["in", [c for c, _p in changes[:25]]]}, fields=["name", "item_name"], as_list=1)) if changes else {}
+	plan = pricing.plan_prices(pricing.sellable_items(products))
+	todo = [r for r in plan if r.field_changed or r.shopify_differs]
+	todo.sort(key=lambda r: abs(flt(r.new) - flt(r.shopify if r.shopify_differs else r.old)), reverse=True)
+	names = dict(
+		frappe.get_all("Item", filters={"name": ["in", [r.item_code for r in todo[:25]]]}, fields=["name", "item_name"], as_list=1)
+	) if todo else {}
 	return {
 		"products": len(products),
-		"items": len(prices),
-		"change": len(changes),
-		"change_in_shopify": len(linked),
-		"unchanged": sum(1 for p in prices.values() if p["new"] is not None and p["new"] == p["old"]),
-		"no_price": sum(1 for p in prices.values() if p["new"] is None),
+		"items": len(plan),
+		"change": len(todo),
+		"change_erp": sum(1 for r in plan if r.field_changed),
+		"change_in_shopify": sum(1 for r in todo if r.linked),
+		"shopify_only": sum(1 for r in plan if r.shopify_differs and not r.field_changed),
+		"unchanged": sum(1 for r in plan if r.new is not None and not r.field_changed and not r.shopify_differs),
+		"no_price": sum(1 for r in plan if r.new is None),
 		"sample": [
-			{"item_code": code, "item_name": names.get(code), "old": p["old"], "new": p["new"], "in_shopify": code in linked}
-			for code, p in changes[:25]
+			{
+				"item_code": r.item_code,
+				"item_name": names.get(r.item_code),
+				"old": r.shopify if r.shopify_differs else r.old,
+				"new": r.new,
+				"in_shopify": r.linked,
+				"from_shopify": bool(r.shopify_differs),
+			}
+			for r in todo[:25]
 		],
 		"price_list": _setting().get("shopify_price_list"),
 	}
@@ -742,6 +831,8 @@ def run_job(kind: str, targets: list):
 		outcome, note = "ok", None
 		try:
 			note = handler(target)
+			if getattr(note, "warn", False):
+				outcome = "partial"
 		except SkipProduct as e:
 			outcome, note = "skipped", cstr(e)
 		except Exception as e:
@@ -775,6 +866,8 @@ def run_job(kind: str, targets: list):
 
 def _record(job: dict, target: str, outcome: str, note) -> None:
 	job["done"] = cint(job.get("done")) + 1
+	if outcome == "partial":  # done, with variants left out: count it and list it
+		job["ok"] = cint(job.get("ok")) + 1
 	job[outcome] = cint(job.get(outcome)) + 1
 	if outcome != "ok":
 		problems = job.setdefault("problems", [])
@@ -786,13 +879,18 @@ def _update_product_prices(item_code: str) -> str:
 	from ecommerce_integrations.shopify import pricing
 
 	stats = pricing.apply_prices(pricing.sellable_items([item_code]))
-	if not stats["changed"]:
+	if not stats["changed"] and not stats["shopify_fixed"]:
 		if stats["no_price"] and not stats["unchanged"]:
 			raise SkipProduct(_("No price in the price list"))
 		return _("Already up to date")
-	note = _("{0} prices changed").format(stats["changed"])
-	if stats["sent"]:
-		note += " · " + _("{0} sent to Shopify").format(stats["sent"])
+	parts = []
+	if stats["changed"]:
+		parts.append(_("{0} prices changed").format(stats["changed"]))
+	if stats["shopify_fixed"]:
+		parts.append(_("{0} corrected in Shopify").format(stats["shopify_fixed"]))
+	note = " · ".join(parts)
+	if stats["sent"] - stats["shopify_fixed"] > 0:
+		note += " · " + _("{0} sent to Shopify").format(stats["sent"] - stats["shopify_fixed"])
 	if stats["failed"]:
 		note += " · " + _("{0} waiting to sync").format(stats["failed"])
 	return note
@@ -830,21 +928,48 @@ def _send_product(item_code: str) -> str:
 	if not priced:
 		raise SkipProduct(_("No variant has a Shopify price"))
 
+	# check every enabled variant (duplicates can involve one already in Shopify)
+	check = sp.validate_variants_for_shopify(doc, [v.name for v in variants])
+	if check.product_problem:
+		raise SkipProduct(check.product_problem)
+	left_out = []  # (variant, short reason)
+
 	if not sp._is_linked(doc.name):
-		_create_product_with_variants(doc, priced)
-		note = _("Created with {0} variants").format(len(priced))
+		send = [n for n in priced if n in check.valid]
+		left_out = [(n, check.problems[n]["short"]) for n in priced if n in check.problems]
+		if not send:
+			raise SkipProduct(sp.summarize(_unique(check.problems[n]["message"] for n, _r in left_out)))
+		_create_product_with_variants(doc, send)
+		note = _("Created with {0} variants").format(len(send))
 	else:
 		missing = [name for name in priced if not sp._is_linked(name)]
 		if not missing:
 			raise SkipProduct(_("Already in Shopify"))
-		for name in missing:
-			sp._upload_erpnext_item(frappe.get_doc("Item", name), sync_collections=False)
+		send = [n for n in missing if n in check.valid]
+		left_out = [(n, check.problems[n]["short"]) for n in missing if n in check.problems]
+		if not send:
+			raise SkipProduct(sp.summarize(_unique(check.problems[n]["message"] for n, _r in left_out)))
+		added = 0
+		for name in send:
+			try:
+				sp._upload_erpnext_item(frappe.get_doc("Item", name), sync_collections=False)
+				added += 1
+			except sp.VariantDataError as e:
+				left_out.append((name, sp._short_error(e)))
 			frappe.db.commit()
-		note = _("Added {0} variants").format(len(missing))
+		if not added:
+			raise SkipProduct(sp.summarize([f"{n} ({r})" for n, r in left_out]))
+		note = _("Added {0} variants").format(added)
 
 	if unpriced:
 		note += " · " + _("{0} without a Shopify price left out").format(unpriced)
+	if left_out:
+		return Note(note + " · " + _("left out: {0}").format(sp.summarize([f"{n} ({r})" for n, r in left_out])))
 	return note
+
+
+def _unique(values) -> list:
+	return list(dict.fromkeys(values))
 
 
 @temp_shopify_session
@@ -853,10 +978,11 @@ def _create_product_with_variants(template, variant_names):
 	upload per variant), then link everything in ERPNext."""
 	from ecommerce_integrations.shopify import product as sp
 
-	if len(variant_names) > MAX_VARIANTS:
-		raise SkipProduct(_("{0} variants: Shopify allows {1} per product").format(len(variant_names), MAX_VARIANTS))
-	if len(template.attributes) > 3:
-		raise SkipProduct(_("More than 3 attributes: Shopify allows 3 options"))
+	check = sp.validate_variants_for_shopify(template, variant_names)
+	if check.product_problem or check.problems:
+		raise SkipProduct(
+			check.product_problem or sp.summarize(_unique(p["message"] for p in check.problems.values()))
+		)
 
 	setting = frappe.get_doc(SETTING_DOCTYPE)
 	product = Product()

@@ -20,7 +20,8 @@
   "section_break_1",
   "skus",
   "tags",
-  "image"
+  "image",
+  "variant_prices"
  ],
  "fields": [
   {
@@ -116,12 +117,18 @@
    "fieldtype": "Small Text",
    "label": "Image URL",
    "read_only": 1
+  },
+  {
+   "fieldname": "variant_prices",
+   "fieldtype": "Long Text",
+   "label": "Variant Prices (JSON)",
+   "read_only": 1
   }
  ],
  "in_create": 1,
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-16 12:53:36.131750",
+ "modified": "2026-11-23 12:36:37.380670",
  "modified_by": "Administrator",
  "module": "shopify",
  "name": "Shopify Catalogue Product",

@@ -69,6 +69,15 @@ frappe.provide("shopify");
 					empty: __("Nothing is waiting: every change has reached Shopify."),
 				},
 				{
+					key: "needs_fix",
+					label: __("Needs data fix"),
+					icon: "edit",
+					tone: "bad",
+					actions: [],
+					desc: __("Variants missing a Color, Size or other attribute value, or two variants with the same values. They can't go to Shopify until the item is fixed in ISOFT ERP; open the product to see which."),
+					empty: __("Every variant has all its attribute values, and no two are the same."),
+				},
+				{
 					key: "disabled_live",
 					label: __("Disabled here, live in Shopify"),
 					icon: "restriction",
@@ -101,6 +110,15 @@ frappe.provide("shopify");
 					actions: ["publish", "send", "prices"],
 					desc: __("In Shopify as Draft or Archived, or Active but not on the online store."),
 					empty: __("Every product in Shopify is active and published."),
+				},
+				{
+					key: "price_diff",
+					label: __("Price differences"),
+					icon: "money-coins-1",
+					tone: "warn",
+					actions: ["prices"],
+					desc: __("Shopify shows another price than ISOFT ERP. Update prices sends the ERP price (price list + tax); this also runs every night."),
+					empty: __("Every price in Shopify matches ISOFT ERP."),
 				},
 				{
 					key: "no_stock",
@@ -358,6 +376,7 @@ frappe.provide("shopify");
 			this.$main.on("click", ".scat-job-stop", () => frappe.call(API + "stop_job").then(() => this.poll_job()));
 			this.$main.on("click", ".scat-job-close", () => {
 				this.job_dismissed = this.job && this.job.started_at;
+				store.set("job_dismissed", this.job_dismissed);
 				this.render_job();
 			});
 			this.$main.on("click", ".scat-job-more", () => {
@@ -713,6 +732,8 @@ frappe.provide("shopify");
 				pills.push(`<span class="scat-pill is-off">${__("Not in Shopify")}</span>`);
 			} else if (!r.shopify_status) {
 				pills.push(`<span class="scat-pill is-off">${__("In Shopify")}</span>`);
+			} else if (r.shopify_status === "draft" && (r.shopify_tags || "").includes("erp-no-stock")) {
+				pills.push(`<span class="scat-pill is-off">${__("Draft · no stock")}</span>`);
 			} else if (r.shopify_status === "active") {
 				pills.push(
 					r.published
@@ -724,6 +745,7 @@ frappe.provide("shopify");
 			}
 			if (r.pending) pills.push(`<span class="scat-pill is-bad">${__("Waiting to sync")}</span>`);
 			if (r.disabled) pills.push(`<span class="scat-pill is-bad">${__("Disabled here")}</span>`);
+			if (r.needs_fix) pills.push(`<span class="scat-pill is-bad">${__("Needs data fix")}</span>`);
 			return `<div class="scat-pills">${pills.join("")}</div>`;
 		}
 
@@ -746,9 +768,11 @@ frappe.provide("shopify");
 					? __("{0} missing · {1} in stock", [num(r.unlinked), num(r.unlinked_in_stock)])
 					: __("{0} missing", [num(r.unlinked)])}</span>`
 				: "";
-			const unpriced = r.unpriced
+			const unpriced = (r.unpriced
 				? `<span class="scat-sub is-bad">${r.has_variants ? __("{0} without price", [num(r.unpriced)]) : __("No price")}</span>`
-				: "";
+				: "") + (r.price_diffs
+				? `<span class="scat-sub is-warn">${r.has_variants ? __("{0} differ in Shopify", [num(r.price_diffs)]) : __("Shopify differs")}</span>`
+				: "");
 			// nothing can go without a Shopify price, so don't offer it
 			const can_send = !r.disabled && r.missing_priced > 0;
 			const admin = this.admin_url(r.product_id);
@@ -927,9 +951,10 @@ frappe.provide("shopify");
 								<div class="scat-fact"><span>${__("Of those, in Shopify")}</span><b>${num(p.change_in_shopify)}</b></div>
 								<div class="scat-fact"><span>${__("Already right")}</span><b>${num(p.unchanged)}</b></div>
 							</div>
+							${p.shopify_only ? `<p>${__("{0} of them only need Shopify corrected: ISOFT ERP already has the right price.", [num(p.shopify_only)])}</p>` : ""}
 							${p.no_price ? `<p class="scat-sub is-warn">${__("{0} items have no price valid today in the price list and are left as they are.", [num(p.no_price)])}</p>` : ""}
 							${rows ? `<h4 class="scat-h4">${__("Biggest changes")}</h4>
-								<table class="scat-vtable"><thead><tr><th>${__("Item")}</th><th class="scat-num">${__("Now")}</th><th class="scat-num">${__("New")}</th></tr></thead>
+								<table class="scat-vtable"><thead><tr><th>${__("Item")}</th><th class="scat-num">${__("Now (ERP or Shopify)")}</th><th class="scat-num">${__("New")}</th></tr></thead>
 								<tbody>${rows}</tbody></table>` : ""}
 						</div>`;
 					const d = new frappe.ui.Dialog({
@@ -966,13 +991,17 @@ frappe.provide("shopify");
 		render_job() {
 			const job = this.job;
 			const $slot = this.$main.find(".scat-job-slot");
-			if (!job || (job.status !== "running" && this.job_dismissed === job.started_at)) {
+			const dismissed = this.job_dismissed || store.get("job_dismissed", null);
+			const stale = job && job.status !== "running" && job.finished_at
+				&& frappe.datetime.get_diff(frappe.datetime.now_datetime(), job.finished_at) >= 1; // over a day old
+			if (!job || (job.status !== "running" && (dismissed === job.started_at || stale))) {
 				$slot.empty();
 				return;
 			}
 			const running = job.status === "running";
 			const pct = job.total ? Math.round((job.done / job.total) * 100) : 0;
 			const parts = [__("{0} done", [num(job.ok)])];
+			if (job.partial) parts.push(__("{0} with variants left out", [num(job.partial)]));
 			if (job.skipped) parts.push(__("{0} skipped", [num(job.skipped)]));
 			if (job.failed) parts.push(__("{0} failed", [num(job.failed)]));
 			const head = running
@@ -995,7 +1024,7 @@ frappe.provide("shopify");
 					${this.job_open && problems.length ? `<ul class="scat-job-problems">${problems
 						.slice()
 						.reverse()
-						.map((p) => `<li><span class="scat-pcode">${esc(p.target)}</span><span class="${p.outcome === "failed" ? "scat-sub is-bad" : "scat-sub"}">${esc(p.note)}</span></li>`)
+						.map((p) => `<li><span class="scat-pcode">${esc(p.target)}</span><span class="${p.outcome === "failed" ? "scat-sub is-bad" : p.outcome === "partial" ? "scat-sub is-warn" : "scat-sub"}">${esc(p.note)}</span></li>`)
 						.join("")}</ul>` : ""}
 				</div>`);
 		}
@@ -1092,14 +1121,18 @@ frappe.provide("shopify");
 						.join("")}</div></div>` : ""}
 					<div><h4 class="scat-h4">${item.has_variants ? __("Variants") : __("Item")}</h4>
 						<table class="scat-vtable"><thead><tr>
-							<th>${__("Variant")}</th><th class="scat-num">${__("Stock")}</th><th class="scat-num">${__("Price")}</th><th>${__("Shopify")}</th>
+							<th>${__("Variant")}</th><th class="scat-num">${__("Stock")}</th><th class="scat-num">${__("Price")}</th><th class="scat-num">${__("In Shopify")}</th>
 						</tr></thead><tbody>${variants
 							.map((v) => `<tr class="${v.disabled ? "is-disabled" : ""}">
 								<td><div class="scat-vlabel">${esc(v.label)}</div><div class="scat-vcode">${esc(v.item_code)}${v.disabled ? " · " + __("disabled") : ""}</div>
+									${v.problem ? `<div class="scat-sub is-bad">${esc(v.problem)}</div>` : ""}
 									${v.pending ? `<div class="scat-sub is-bad">${esc(v.pending)}</div>` : ""}</td>
 								<td class="scat-num" title="${esc((v.stores || []).map((s) => `${s.store}: ${num(s.qty)}`).join("\n"))}">${num(v.stock)}</td>
 								<td class="scat-num">${v.price > 0 ? format_currency(v.price, null, 0) : `<span class="scat-sub is-bad">${__("None")}</span>`}</td>
-								<td>${v.in_shopify ? `<span class="scat-tick">${__("Yes")}</span>` : `<span class="scat-cross">${__("No")}</span>`}</td>
+								<td class="scat-num">${!v.in_shopify ? `<span class="scat-cross">${__("No")}</span>`
+									: v.shopify_price == null ? `<span class="scat-tick">${__("Yes")}</span>`
+									: Math.abs(v.shopify_price - v.price) >= 1 ? `<span class="scat-sub is-warn" title="${esc(__("Shopify shows another price"))}">${format_currency(v.shopify_price, null, 0)}</span>`
+									: `<span class="scat-tick">${format_currency(v.shopify_price, null, 0)}</span>`}</td>
 							</tr>`)
 							.join("")}</tbody></table>
 					</div>
@@ -1107,6 +1140,7 @@ frappe.provide("shopify");
 				<div class="scat-drawer-actions">
 					${can_send ? `<button class="scat-btn is-primary scat-drawer-act" data-action="send" data-key="${esc(item.name)}">${icon("upload")}${esc(send_label)}</button>` : ""}
 					${can_publish ? `<button class="scat-btn ${can_send ? "" : "is-primary"} scat-drawer-act" data-action="publish" data-key="${esc(item.name)}">${icon("view")}${__("Publish")}</button>` : ""}
+					${this.meta.price_sync && this.meta.price_sync.enabled ? `<button class="scat-btn scat-drawer-act" data-action="prices" data-key="${esc(item.name)}">${icon("money-coins-1")}${__("Update prices")}</button>` : ""}
 					<a class="scat-btn" href="/app/item/${encodeURIComponent(item.name)}">${icon("edit")}${__("Open item")}</a>
 					${admin ? `<a class="scat-btn" href="${admin}" target="_blank" rel="noopener">${icon("arrow-up-right")}${__("Open in Shopify")}</a>` : ""}
 				</div>`);

@@ -55,6 +55,7 @@
   "inventory_sync_section",
   "warehouse",
   "update_erpnext_stock_levels_to_shopify",
+  "draft_when_no_stock",
   "inventory_sync_frequency",
   "fetch_shopify_locations",
   "shopify_warehouse_mapping",
@@ -314,6 +315,14 @@
   },
   {
    "default": "0",
+   "depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
+   "description": "After each stock sync: products with no stock in the mapped warehouses go to Draft, and back to Active when stock returns. Only products drafted this way are reactivated.",
+   "fieldname": "draft_when_no_stock",
+   "fieldtype": "Check",
+   "label": "Set products to Draft when they have no stock"
+  },
+  {
+   "default": "0",
    "fieldname": "is_old_data_migrated",
    "fieldtype": "Check",
    "hidden": 1,
@@ -435,7 +444,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-16 13:16:10.350392",
+ "modified": "2026-11-23 12:38:05.728430",
  "modified_by": "Administrator",
  "module": "shopify",
  "name": "Shopify Setting",

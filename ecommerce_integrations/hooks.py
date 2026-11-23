@@ -147,6 +147,7 @@ scheduler_events = {
 		"ecommerce_integrations.shopify.pricing.queue_prices_changing_today",
 	],
 	"daily_long": [
+		"ecommerce_integrations.shopify.pricing.reconcile_all_prices",
 		"ecommerce_integrations.zenoti.doctype.zenoti_settings.zenoti_settings.sync_stocks"
 	],
 	"hourly": [
