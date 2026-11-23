@@ -269,16 +269,16 @@ def reconcile_all_prices() -> None:
 	if not is_enabled(setting):
 		return
 	frappe.set_user("Administrator")
-	codes = frappe.db.sql_list(
-		"""select i.name from tabItem i
-		where i.has_variants = 0 and (
-			exists (select 1 from `tabItem Price` ip where ip.item_code in (i.name, ifnull(i.variant_of, ''))
-				and ip.price_list = %(pl)s and ip.selling = 1)
-			or exists (select 1 from `tabEcommerce Item` e where e.erpnext_item_code = i.name
-				and e.integration = %(integration)s)
-		)""",
-		{"pl": setting.shopify_price_list, "integration": MODULE_NAME},
+	# two indexed lookups (an "item or its template" OR-condition per item is
+	# too slow on a large catalogue): items with a price, plus linked items
+	priced = frappe.db.sql_list(
+		"select distinct item_code from `tabItem Price` where price_list = %s and selling = 1",
+		setting.shopify_price_list,
 	)
+	linked = frappe.db.sql_list(
+		"select distinct erpnext_item_code from `tabEcommerce Item` where integration = %s", MODULE_NAME
+	)
+	codes = sorted(set(sellable_items(priced)) | set(sellable_items(linked)))
 	for i in range(0, len(codes), CHUNK):
 		apply_prices(codes[i : i + CHUNK], setting)
 
