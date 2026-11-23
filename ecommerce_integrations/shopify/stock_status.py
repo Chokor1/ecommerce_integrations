@@ -138,14 +138,3 @@ def _change(product_id, draft: bool):
 
 	return change()
 
-
-def first_run_after_migrate() -> None:
-	"""Once, after the update: read Shopify (statuses + prices), correct
-	prices, then draft/reactivate by stock."""
-	from ecommerce_integrations.shopify.catalogue import refresh_shopify_snapshot
-	from ecommerce_integrations.shopify.pricing import reconcile_all_prices
-
-	frappe.set_user("Administrator")
-	refresh_shopify_snapshot()
-	reconcile_all_prices()
-	sync_status_by_stock()
