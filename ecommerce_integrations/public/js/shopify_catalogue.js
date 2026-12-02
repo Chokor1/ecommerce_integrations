@@ -132,6 +132,82 @@ frappe.provide("shopify");
 			],
 		},
 		{
+			key: "images",
+			label: __("Product photos"),
+			icon: "image",
+			items: [
+				{
+					key: "img_missing",
+					label: __("No photo in Shopify"),
+					icon: "image",
+					tone: "warn",
+					actions: ["find_images"],
+					desc: __("In Shopify without a photo. Find photos looks the item code up on the brand's image server and checks what it finds; nothing is saved here or sent to Shopify yet."),
+					empty: __("Every product in Shopify has a photo, or one is on its way."),
+				},
+				{
+					key: "img_review",
+					label: __("To review"),
+					icon: "review",
+					tone: "warn",
+					photos: true,
+					actions: ["approve", "reject"],
+					desc: __("Photos found for the products, waiting for someone to look at them. Approve the right ones; reject the rest with a reason."),
+					empty: __("No photo is waiting for review."),
+				},
+				{
+					key: "img_ready",
+					label: __("Approved"),
+					icon: "tick",
+					tone: "brand",
+					photos: true,
+					actions: ["publish_images", "reject"],
+					desc: __("Approved photos. They are sent to Shopify every 15 minutes (or now with Publish photos), unless trial mode is on."),
+					empty: __("No approved photo is waiting to be published."),
+				},
+				{
+					key: "img_publishing",
+					label: __("Shopify processing"),
+					icon: "refresh",
+					tone: "muted",
+					photos: true,
+					actions: [],
+					desc: __("Shopify was given the photo's address and is downloading it. This usually takes seconds."),
+					empty: __("Shopify is not processing any photo."),
+				},
+				{
+					key: "img_live",
+					label: __("Live"),
+					icon: "website",
+					tone: "brand",
+					photos: true,
+					actions: [],
+					desc: __("Photos Shopify has downloaded and shows on the product."),
+					empty: __("No photo was published yet."),
+				},
+				{
+					key: "img_failed",
+					label: __("Failed"),
+					icon: "solid-warning",
+					tone: "bad",
+					photos: true,
+					actions: ["retry", "reject"],
+					desc: __("Shopify refused the photo or couldn't download it after three tries. The reason is on each photo."),
+					empty: __("No photo failed."),
+				},
+				{
+					key: "img_rejected",
+					label: __("Rejected"),
+					icon: "close",
+					tone: "muted",
+					photos: true,
+					actions: [],
+					desc: __("Rejected by a person or by the technical check, with the reason. A rejected photo is never proposed again for that product."),
+					empty: __("No photo was rejected."),
+				},
+			],
+		},
+		{
 			key: "catalogue",
 			label: __("Catalogue"),
 			icon: "list",
@@ -166,6 +242,33 @@ frappe.provide("shopify");
 		publish: { label: __("Publish"), icon: "view", method: "publish", key: "product_id" },
 		import: { label: __("Import"), icon: "arrow-down-left", method: "import_from_shopify", key: "product_id" },
 		prices: { label: __("Update prices"), icon: "money-coins-1", method: "update_prices", key: "item_code" },
+		find_images: { label: __("Find photos"), icon: "search", method: "find_images", key: "item_code", photos: true },
+		publish_images: { label: __("Publish photos"), short: __("Publish"), icon: "upload", method: "publish_images", key: "name", photos: true },
+		// instant (no background task)
+		approve: { label: __("Approve"), icon: "tick", method: "approve_images", key: "name", photos: true, review: true },
+		reject: { label: __("Reject"), icon: "close", method: "reject_images", key: "name", photos: true, review: true },
+		retry: { label: __("Try again"), icon: "refresh", method: "retry_images", key: "name", photos: true },
+	};
+	const REJECT_REASONS = [
+		__("Wrong product"),
+		__("Wrong colour"),
+		__("Poor quality"),
+		__("Not suitable for the shop"),
+	];
+	// photo history, in plain words
+	const EVENT_TEXT = {
+		found: __("Found on the brand's image server"),
+		checked: __("Passed the technical check"),
+		not_found: __("Looked up: no photo for this code"),
+		approved: __("Approved"),
+		rejected: __("Rejected"),
+		retry_requested: __("Sent back for another try"),
+		sent: __("Address given to Shopify"),
+		live: __("Live in Shopify"),
+		failed: __("Failed"),
+		failed_will_retry: __("Shopify couldn't download it; will try again"),
+		cleanup_failed: __("Couldn't remove the failed photo from Shopify"),
+		source_paused: __("Brand image server paused"),
 	};
 	const ACTIVE = ["queued", "running"];
 	const is_active = (job) => !!job && ACTIVE.includes(job.status);
@@ -180,7 +283,10 @@ frappe.provide("shopify");
 		publish: __("Publishing"),
 		import: __("Importing from Shopify"),
 		prices: __("Updating prices"),
+		find_images: __("Looking for photos"),
+		publish_images: __("Publishing photos"),
 	};
+	const is_photos = (bucket) => !!(BUCKETS[bucket] && BUCKETS[bucket].photos);
 
 	shopify.Catalogue = class Catalogue {
 		constructor(wrapper) {
@@ -262,7 +368,7 @@ frappe.provide("shopify");
 					<div class="scat-tools"></div>
 					<div class="scat-job-slot"></div>
 					<section class="scat-card">
-						<div class="scat-table-wrap"><table class="scat-table"><thead></thead><tbody></tbody></table></div>
+						<div class="scat-table-wrap"><table class="scat-table"><thead></thead><tbody></tbody></table><div class="scat-grid" hidden></div></div>
 						<div class="scat-foot-bar"></div>
 					</section>
 				</main>`).appendTo(this.$root);
@@ -378,8 +484,32 @@ frappe.provide("shopify");
 			});
 			this.$main.on("click", ".scat-row-act", function (e) {
 				e.stopPropagation();
-				const key = $(this).closest("tr").attr("data-key");
+				const key = $(this).closest("[data-key]").attr("data-key");
 				me.run_action($(this).attr("data-action"), [key]);
+			});
+			// photo grid
+			this.$main.on("change", ".scat-icard .scat-check", function () {
+				const $card = $(this).closest(".scat-icard");
+				const key = $card.attr("data-key");
+				this.checked ? me.selected.add(key) : me.selected.delete(key);
+				me.all_matching = false;
+				$card.toggleClass("is-selected", this.checked);
+				me.render_selbar();
+				me.sync_head_check();
+			});
+			this.$main.on("click", ".scat-icard", function (e) {
+				if ($(e.target).closest("a, button, input, label").length) return;
+				const $check = $(this).find(".scat-check");
+				if ($check.length) $check.prop("checked", !$check.prop("checked")).trigger("change");
+			});
+			this.$main.on("click", ".scat-icard-prod", function () {
+				me.open_drawer($(this).attr("data-product"));
+			});
+			this.$main.on("change", ".scat-grid-all", function () {
+				me.rows.forEach((r) => (this.checked ? me.selected.add(me.key_of(r)) : me.selected.delete(me.key_of(r))));
+				me.all_matching = false;
+				me.render_rows();
+				me.render_selbar();
 			});
 			this.$main.on("click", ".scat-job-stop", () => frappe.call(API + "stop_job").then(() => this.poll_job()));
 			this.$main.on("click", ".scat-job-close", () => {
@@ -441,6 +571,12 @@ frappe.provide("shopify");
 					? `https://admin.shopify.com/store/${encodeURIComponent(message.shop_handle)}/products`
 					: null;
 				this.$main.find(".scat-admin").toggle(!!admin).attr("href", admin);
+				if (!message.can_manage) {
+					// photo reviewers only see the photo sections
+					this.$root.addClass("is-reviewer");
+					if (!is_photos(this.bucket)) this.bucket = "img_review";
+					this.render_nav();
+				}
 				this.render_tools();
 				this.render_fresh();
 				this.render_notices();
@@ -525,6 +661,7 @@ frappe.provide("shopify");
 			this.$side.find(".scat-group").removeClass("is-flyout");
 			this.render_nav_active();
 			this.render_tools();
+			this.render_notices();
 			this.load();
 		}
 
@@ -538,12 +675,17 @@ frappe.provide("shopify");
 		}
 
 		key_of(row) {
+			if (is_photos(this.bucket)) return row.name;
 			return this.bucket === "only_shopify" ? String(row.product_id) : row.item_code;
 		}
 
 		// ------------------------------------------------------------ render: sidebar
 		render_nav() {
-			const html = GROUPS.map(
+			const reviewer = this.meta && !this.meta.can_manage;
+			const groups = reviewer
+				? GROUPS.filter((g) => g.key === "images").map((g) => Object.assign({}, g, { items: g.items.filter((b) => b.photos) }))
+				: GROUPS;
+			const html = groups.map(
 				(g) => `
 				<div class="scat-group ${this.closed_groups.has(g.key) ? "is-closed" : ""}" data-group="${g.key}">
 					<button class="scat-group-head" title="${esc(g.label)}" aria-label="${esc(g.label)}">
@@ -610,6 +752,11 @@ frappe.provide("shopify");
 			if (this.meta && !this.meta.enabled) {
 				notes.push(__("The Shopify integration is disabled in Shopify Setting: you can look, but nothing can be sent."));
 			}
+			const img = (this.meta && this.meta.images) || {};
+			if (this.meta && (is_photos(this.bucket) || this.bucket === "img_missing")) {
+				if (!img.enabled) notes.push(__("Product photos are off. Turn on \"Product images\" in Shopify Setting to find, review and publish photos."));
+				else if (img.trial) notes.push(__("Trial mode: photos are found and reviewed, but never sent to Shopify. Turn trial mode off in Shopify Setting when the team is happy with the results."));
+			}
 			if (this.snapshot && !this.snapshot.refreshed_at && !this.snapshot.refreshing) {
 				notes.push(__("Shopify's status and publication are not loaded yet. Use the refresh button at the bottom of the sidebar."));
 			}
@@ -622,6 +769,7 @@ frappe.provide("shopify");
 		render_head() {
 			const b = BUCKETS[this.bucket];
 			this.$main.find(".scat-title").text(b.label);
+			this.$main.find(".scat-export").toggle(!is_photos(this.bucket) && !!(this.meta ? this.meta.can_manage : true));
 			this.$main.find(".scat-desc").text(b.desc);
 			document.title = `${b.label} · ${__("Shopify Catalogue")}`;
 		}
@@ -629,6 +777,7 @@ frappe.provide("shopify");
 		render_tools(keep_search_focus) {
 			if (!this.meta) return;
 			const only = this.bucket === "only_shopify";
+			const photos = is_photos(this.bucket);
 			const f = this.filters;
 			const select = (key, label, options, value_key, label_key) => {
 				const opts = (options || [])
@@ -648,11 +797,11 @@ frappe.provide("shopify");
 						placeholder="${esc(only ? __("Search title or SKU") : __("Search name or code"))}"
 						aria-label="${__("Search")}">
 				</label>
-				${only ? "" : select("store", __("All Shopify stores"), this.meta.stores, "warehouse", "name")}
+				${only || photos ? "" : select("store", __("All Shopify stores"), this.meta.stores, "warehouse", "name")}
 				${only ? "" : select("brand", __("Any brand"), this.meta.brands)}
 				${only ? "" : select("item_group", __("Any group"), this.meta.item_groups)}
 				${only || !this.meta.genders.length ? "" : select("gender", __("Any gender"), this.meta.genders)}
-				${only ? "" : `<label class="scat-toggle ${f.has_price ? "is-set" : ""}">
+				${only || photos ? "" : `<label class="scat-toggle ${f.has_price ? "is-set" : ""}">
 					<input type="checkbox" class="scat-check scat-has-price" ${f.has_price ? "checked" : ""}>
 					${__("Hide products without price")}</label>`}
 				${active ? `<button class="scat-clear">${__("Clear filters")}</button>` : ""}`;
@@ -686,7 +835,20 @@ frappe.provide("shopify");
 			];
 		}
 
+		show_grid(on) {
+			this.$main.find(".scat-table").prop("hidden", on);
+			this.$main.find(".scat-grid").prop("hidden", !on);
+		}
+
 		render_skeleton() {
+			if (is_photos(this.bucket)) {
+				this.show_grid(true);
+				this.$main.find(".scat-grid").html(
+					`<div class="scat-grid-cards">${Array.from({ length: 8 }, () => `<div class="scat-icard is-skel"><div class="scat-icard-img"></div><div class="scat-icard-body"><span></span><span></span></div></div>`).join("")}</div>`
+				);
+				return;
+			}
+			this.show_grid(false);
 			const cols = this.columns();
 			this.render_thead(cols);
 			const cells = cols.map(() => `<td><span style="width:${40 + Math.round(Math.random() * 50)}%"></span></td>`).join("");
@@ -713,6 +875,11 @@ frappe.provide("shopify");
 		}
 
 		render_rows() {
+			if (is_photos(this.bucket)) {
+				this.render_grid();
+				return;
+			}
+			this.show_grid(false);
 			const cols = this.columns();
 			this.render_thead(cols);
 			const $body = this.$main.find("tbody");
@@ -737,6 +904,11 @@ frappe.provide("shopify");
 
 		append_rows(rows) {
 			if (!rows.length) return;
+			if (is_photos(this.bucket)) {
+				this.$main.find(".scat-grid-cards").append(rows.map((r) => this.photo_card(r)).join(""));
+				this.sync_head_check();
+				return;
+			}
 			this.$main.find("tbody").append(this.rows_html(rows));
 			this.sync_head_check();
 		}
@@ -830,6 +1002,59 @@ frappe.provide("shopify");
 				</td></tr>`;
 		}
 
+		// ------------------------------------------------------------ render: photo grid
+		render_grid() {
+			this.show_grid(true);
+			const $grid = this.$main.find(".scat-grid");
+			if (!this.rows.length) {
+				const filtered = Object.keys(this.filters).length;
+				$grid.html(`<div class="scat-empty">
+					<div class="scat-empty-title">${filtered ? __("No photos match these filters") : __("Nothing here")}</div>
+					<p>${esc(filtered ? __("Try another brand or group, or clear the filters.") : BUCKETS[this.bucket].empty)}</p>
+					${filtered ? `<button class="scat-btn scat-clear">${__("Clear filters")}</button>` : ""}
+				</div>`);
+				return;
+			}
+			const can_select = this.photo_actions().length > 0;
+			$grid.html(`
+				${can_select ? `<div class="scat-grid-head"><label class="scat-toggle"><input type="checkbox" class="scat-check scat-grid-all">${__("Select all shown")}</label>
+					<span class="scat-muted">${__("Click a photo to select it; the product name opens the product.")}</span></div>` : ""}
+				<div class="scat-grid-cards">${this.rows.map((r) => this.photo_card(r)).join("")}</div>`);
+			this.sync_head_check();
+		}
+
+		photo_actions() {
+			const reviewer = this.meta && !this.meta.can_manage;
+			return (BUCKETS[this.bucket].actions || []).filter((k) => !reviewer || ACTIONS[k].review);
+		}
+
+		photo_card(r) {
+			const sel = this.selected.has(r.name) || this.all_matching;
+			const size = r.width ? `${num(r.width)} × ${num(r.height)}` : "";
+			const meta = [r.product, r.view, size].filter(Boolean).map(esc).join(" · ");
+			let note = "";
+			if (r.status === "Rejected") note = `<span class="scat-sub is-bad">${esc(r.reject_reason)}${r.decided_by ? ` · ${esc(r.decided_by)}` : ""}</span>`;
+			else if (r.status === "Failed") note = `<span class="scat-sub is-bad">${esc(r.last_error)}</span>`;
+			else if (r.status === "Approved" && r.last_error)
+				note = `<span class="scat-sub is-warn">${esc(__("Will try again: {0}", [r.last_error]))}</span>`;
+			else if (r.status === "Approved" && r.decided_by) note = `<span class="scat-sub">${esc(__("Approved by {0}", [r.decided_by]))}</span>`;
+			else if (r.status === "Live" && r.live_at) note = `<span class="scat-sub">${esc(__("Live {0}", [frappe.datetime.prettyDate(r.live_at)]))}</span>`;
+			const acts = this.photo_actions()
+				.map((k) => `<button class="scat-btn is-sm ${k === "approve" ? "is-primary" : ""} scat-row-act" data-action="${k}" title="${esc(ACTIONS[k].label)}">${icon(ACTIONS[k].icon)}${esc(ACTIONS[k].short || ACTIONS[k].label)}</button>`)
+				.join("");
+			return `<div class="scat-icard ${sel ? "is-selected" : ""}" data-key="${esc(r.name)}">
+				<a class="scat-icard-img" href="${esc(r.source_url)}" target="_blank" rel="noopener noreferrer" title="${__("Open full size")}">
+					<img src="${esc(r.thumb_url)}" alt="${esc(r.item_name)}" loading="lazy" referrerpolicy="no-referrer"></a>
+				${acts ? `<label class="scat-icard-check" title="${__("Select")}"><input type="checkbox" class="scat-check" ${sel ? "checked" : ""} aria-label="${esc(__("Select {0}", [r.item_name]))}"></label>` : ""}
+				<div class="scat-icard-body">
+					<button class="scat-icard-prod" data-product="${esc(r.product)}">${esc(r.item_name || r.product)}</button>
+					<div class="scat-prod-meta">${meta}</div>
+					${note}
+				</div>
+				${acts ? `<div class="scat-icard-acts">${acts}</div>` : ""}
+			</div>`;
+		}
+
 		admin_url(product_id) {
 			if (!product_id || !this.meta || !this.meta.shop_handle) return null;
 			return `https://admin.shopify.com/store/${encodeURIComponent(this.meta.shop_handle)}/products/${encodeURIComponent(product_id)}`;
@@ -853,7 +1078,7 @@ frappe.provide("shopify");
 		}
 
 		sync_head_check() {
-			const $head = this.$main.find("thead .scat-check");
+			const $head = this.$main.find(is_photos(this.bucket) ? ".scat-grid-all" : "thead .scat-check");
 			const keys = this.rows.map((r) => this.key_of(r));
 			const n = keys.filter((k) => this.selected.has(k)).length;
 			$head.prop("checked", this.all_matching || (keys.length && n === keys.length));
@@ -870,8 +1095,10 @@ frappe.provide("shopify");
 
 		render_selbar() {
 			const price_sync = this.meta && this.meta.price_sync && this.meta.price_sync.enabled;
+			const reviewer = this.meta && !this.meta.can_manage;
 			const actions = (BUCKETS[this.bucket].actions || [])
 				.filter((k) => k !== "prices" || price_sync)
+				.filter((k) => !reviewer || ACTIONS[k].review)
 				.map((k) => [k, ACTIONS[k]]);
 			const n = this.all_matching ? this.total : this.selected.size;
 			this.$root.toggleClass("has-selection", !!n);
@@ -893,6 +1120,10 @@ frappe.provide("shopify");
 		run_action(kind, keys) {
 			const action = ACTIONS[kind];
 			if (!action) return;
+			if (action.photos) {
+				this.run_photo_action(kind, keys);
+				return;
+			}
 			// prices are worked out and stored even with the integration off; they
 			// reach Shopify once it is on
 			if (kind !== "prices" && this.meta && !this.meta.enabled) {
@@ -939,6 +1170,70 @@ frappe.provide("shopify");
 				import: __("Import {0} from Shopify into ERPNext as items?", [what]),
 			};
 			frappe.confirm(messages[kind], () => this.start_job(action, args));
+		}
+
+		run_photo_action(kind, keys) {
+			const action = ACTIONS[kind];
+			const img = this.meta.images || {};
+			if (!img.enabled) {
+				frappe.msgprint(__("Product photos are off. Turn on \"Product images\" in Shopify Setting first."));
+				return;
+			}
+			const args = keys
+				? { [action.key === "name" ? "names" : "item_codes"]: JSON.stringify(keys) }
+				: { bucket: this.bucket, filters: JSON.stringify(this.filters) };
+			const count = keys ? keys.length : this.total;
+			const photos = count === 1 ? __("1 photo") : __("{0} photos", [num(count)]);
+			const products = count === 1 ? __("1 product") : __("{0} products", [num(count)]);
+
+			const now = (extra) =>
+				frappe.call({ method: API + action.method, args: Object.assign(args, extra || {}), freeze: true }).then(({ message }) => {
+					frappe.show_alert({ message: __("{0}: {1}", [action.label, num(message.done)]), indicator: "green" });
+					this.clear_selection(true);
+					if (this.open_key && this.$drawer.hasClass("is-open") && !is_photos(this.bucket)) this.open_drawer(this.open_key);
+					this.load();
+				});
+
+			if (kind === "approve" || kind === "retry") return now();
+			if (kind === "reject") {
+				const other = __("Other");
+				const d = new frappe.ui.Dialog({
+					title: __("Reject {0}", [photos]),
+					fields: [
+						{ fieldtype: "Select", fieldname: "why", label: __("Reason"), options: ["", ...REJECT_REASONS, other].join("\n"), reqd: 1 },
+						{ fieldtype: "Data", fieldname: "other", label: __("Say why"), depends_on: `eval:doc.why==${JSON.stringify(other)}` },
+					],
+					primary_action_label: __("Reject"),
+					primary_action: (v) => {
+						const reason = v.why === other ? (v.other || "").trim() : v.why;
+						if (!reason) return frappe.msgprint(__("Say why the photo is rejected."));
+						d.hide();
+						now({ reason });
+					},
+				});
+				d.show();
+				return;
+			}
+			if (is_active(this.job)) {
+				frappe.msgprint(__("Another task is still running. Wait for it to finish or stop it."));
+				return;
+			}
+			if (kind === "publish_images") {
+				if (img.trial) return frappe.msgprint(__("Trial mode is on in Shopify Setting: photos are not published."));
+				if (!this.meta.enabled) return frappe.msgprint(__("The Shopify integration is disabled in Shopify Setting."));
+				frappe.confirm(
+					__("Send {0} to Shopify?", [photos]) + "<br><br>" + __("Shopify is given each photo's address and downloads it itself; nothing is stored in ISOFT ERP."),
+					() => this.start_job(action, args)
+				);
+				return;
+			}
+			// find_images
+			const brands = (img.sources || []).join(", ") || __("none");
+			frappe.confirm(
+				__("Look up photos for {0}?", [products]) + "<br><br>" +
+				__("Brands with an image server: {0}. Up to {1} photos per product; each is checked and waits for review.", [esc(brands), num(img.per_product)]),
+				() => this.start_job(action, args)
+			);
 		}
 
 		start_job(action, args) {
@@ -1028,7 +1323,7 @@ frappe.provide("shopify");
 			// a queued job says what is still running ahead of it on its queue
 			const ahead = (this.activities || []).filter((a) => a.name !== "catalogue_job" && a.queue === job.queue);
 			const head = queued
-				? `<b>${esc(JOB_VERBS[job.kind])}</b> · ${num(job.total)} ${__("products")} · ${ahead.length
+				? `<b>${esc(JOB_VERBS[job.kind])}</b> · ${num(job.total)} ${job.kind === "publish_images" ? __("photos") : __("products")} · ${ahead.length
 					? esc(__("Waiting for: {0}", [ahead.map((a) => activity_text(a, true)).join(__(", then "))]))
 					: __("Starting…")}`
 				: running
@@ -1163,14 +1458,48 @@ frappe.provide("shopify");
 							</tr>`)
 							.join("")}</tbody></table>
 					</div>
+					${this.drawer_photos(d)}
 				</div>
 				<div class="scat-drawer-actions">
+					${this.meta.can_manage && this.meta.images && this.meta.images.enabled && d.product_id
+						? `<button class="scat-btn scat-drawer-act" data-action="find_images" data-key="${esc(item.name)}">${icon("search")}${__("Find photos")}</button>` : ""}
 					${can_send ? `<button class="scat-btn is-primary scat-drawer-act" data-action="send" data-key="${esc(item.name)}">${icon("upload")}${esc(send_label)}</button>` : ""}
 					${can_publish ? `<button class="scat-btn ${can_send ? "" : "is-primary"} scat-drawer-act" data-action="publish" data-key="${esc(item.name)}">${icon("view")}${__("Publish")}</button>` : ""}
 					${this.meta.price_sync && this.meta.price_sync.enabled ? `<button class="scat-btn scat-drawer-act" data-action="prices" data-key="${esc(item.name)}">${icon("money-coins-1")}${__("Update prices")}</button>` : ""}
 					<a class="scat-btn" href="/app/item/${encodeURIComponent(item.name)}">${icon("edit")}${__("Open item")}</a>
 					${admin ? `<a class="scat-btn" href="${admin}" target="_blank" rel="noopener">${icon("arrow-up-right")}${__("Open in Shopify")}</a>` : ""}
 				</div>`);
+		}
+
+		drawer_photos(d) {
+			const photos = d.images || [];
+			const events = d.image_events || [];
+			if (!photos.length && !events.length) return "";
+			const pill = { Live: "is-ok", Publishing: "is-warn", Approved: "is-ok", Checked: "is-warn", Failed: "is-bad", Rejected: "is-off", Removed: "is-off" };
+			const label = { Checked: __("To review"), Publishing: __("Shopify processing") };
+			const strip = photos
+				.map((p) => `<a class="scat-dphoto" href="${esc(p.source_url)}" target="_blank" rel="noopener noreferrer"
+					title="${esc([p.view, p.reject_reason || p.last_error].filter(Boolean).join(" · "))}">
+					<img src="${esc(p.thumb_url)}" alt="" loading="lazy" referrerpolicy="no-referrer">
+					<span class="scat-pill ${pill[p.status] || "is-off"}">${esc(label[p.status] || __(p.status))}</span></a>`)
+				.join("");
+			const history = events
+				.map((e) => {
+					let extra = "";
+					try {
+						const x = JSON.parse(e.details || "{}");
+						extra = x.reason || x.error || "";
+					} catch (err) {
+						/* plain text */
+					}
+					return `<li><span class="scat-hist-when">${esc(frappe.datetime.prettyDate(e.at))}</span>
+						<span>${esc(EVENT_TEXT[e.event] || e.event)}${extra ? ` · <span class="scat-muted">${esc(extra)}</span>` : ""}
+						<span class="scat-muted">· ${esc(e.actor)}${e.actor_type === "Job" ? " " + __("(automatic)") : ""}</span></span></li>`;
+				})
+				.join("");
+			return `<div><h4 class="scat-h4">${__("Photos")}</h4>
+				${strip ? `<div class="scat-dphotos">${strip}</div>` : `<p class="scat-muted" style="margin:0">${__("No photos found yet.")}</p>`}
+				${history ? `<h4 class="scat-h4" style="margin-top:14px">${__("Photo history")}</h4><ul class="scat-hist">${history}</ul>` : ""}</div>`;
 		}
 
 		render_drawer_shopify(r) {

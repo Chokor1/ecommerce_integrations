@@ -884,7 +884,9 @@ def _is_shop_wide_error(error: Exception) -> bool:
 
 	from ecommerce_integrations.shopify.connection import ShopifyShopUnavailable
 
-	if isinstance(error, (ShopifyShopUnavailable, conn.ServerError, socket.timeout, TimeoutError)):
+	from ecommerce_integrations.shopify.images import ShopWideError
+
+	if isinstance(error, (ShopifyShopUnavailable, ShopWideError, conn.ServerError, socket.timeout, TimeoutError)):
 		return True
 	if isinstance(error, (conn.UnauthorizedAccess, conn.ForbiddenAccess)):
 		return True

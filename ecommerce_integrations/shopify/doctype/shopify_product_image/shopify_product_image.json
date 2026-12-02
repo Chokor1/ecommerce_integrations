@@ -1,0 +1,279 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-02 12:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "product",
+  "item_name",
+  "status",
+  "view",
+  "view_index",
+  "source",
+  "shopify_product_id",
+  "column_break_1",
+  "width",
+  "height",
+  "bytes",
+  "fingerprint",
+  "url_hash",
+  "section_addresses",
+  "source_url",
+  "thumb_url",
+  "section_check",
+  "check_result",
+  "ai_model",
+  "ai_confidence",
+  "ai_cost",
+  "ai_verdict",
+  "column_break_2",
+  "decided_by",
+  "decided_at",
+  "reject_reason",
+  "section_publish",
+  "shopify_media_id",
+  "live_at",
+  "attempts",
+  "next_try_at",
+  "last_error"
+ ],
+ "fields": [
+  {
+   "fieldname": "product",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Product",
+   "options": "Item",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "item_name",
+   "fieldtype": "Data",
+   "label": "Product Name",
+   "read_only": 1
+  },
+  {
+   "default": "Found",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Found\nChecked\nApproved\nPublishing\nLive\nFailed\nRejected\nRemoved",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "view",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "View",
+   "read_only": 1
+  },
+  {
+   "fieldname": "view_index",
+   "fieldtype": "Int",
+   "label": "View Order",
+   "read_only": 1
+  },
+  {
+   "fieldname": "source",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Source",
+   "options": "Shopify Image Source",
+   "read_only": 1
+  },
+  {
+   "fieldname": "shopify_product_id",
+   "fieldtype": "Data",
+   "label": "Shopify Product ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "width",
+   "fieldtype": "Int",
+   "label": "Width",
+   "read_only": 1
+  },
+  {
+   "fieldname": "height",
+   "fieldtype": "Int",
+   "label": "Height",
+   "read_only": 1
+  },
+  {
+   "fieldname": "bytes",
+   "fieldtype": "Int",
+   "label": "Size (bytes)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "fingerprint",
+   "fieldtype": "Data",
+   "label": "Fingerprint",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "url_hash",
+   "fieldtype": "Data",
+   "label": "Address Hash",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "section_addresses",
+   "fieldtype": "Section Break",
+   "label": "Addresses"
+  },
+  {
+   "fieldname": "source_url",
+   "fieldtype": "Small Text",
+   "label": "Image Address",
+   "read_only": 1
+  },
+  {
+   "fieldname": "thumb_url",
+   "fieldtype": "Small Text",
+   "label": "Preview Address",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_check",
+   "fieldtype": "Section Break",
+   "label": "Check and decision"
+  },
+  {
+   "fieldname": "check_result",
+   "fieldtype": "Small Text",
+   "label": "Technical Check",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ai_model",
+   "fieldtype": "Data",
+   "label": "AI Model",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ai_confidence",
+   "fieldtype": "Float",
+   "label": "AI Confidence",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ai_cost",
+   "fieldtype": "Float",
+   "label": "AI Cost (USD)",
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ai_verdict",
+   "fieldtype": "Code",
+   "label": "AI Verdict",
+   "options": "JSON",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "decided_by",
+   "fieldtype": "Data",
+   "label": "Decided By",
+   "read_only": 1
+  },
+  {
+   "fieldname": "decided_at",
+   "fieldtype": "Datetime",
+   "label": "Decided At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reject_reason",
+   "fieldtype": "Small Text",
+   "label": "Reject Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_publish",
+   "fieldtype": "Section Break",
+   "label": "Shopify"
+  },
+  {
+   "fieldname": "shopify_media_id",
+   "fieldtype": "Data",
+   "label": "Shopify Media ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "live_at",
+   "fieldtype": "Datetime",
+   "label": "Live Since",
+   "read_only": 1
+  },
+  {
+   "fieldname": "attempts",
+   "fieldtype": "Int",
+   "label": "Attempts",
+   "read_only": 1
+  },
+  {
+   "fieldname": "next_try_at",
+   "fieldtype": "Datetime",
+   "label": "Next Try",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_error",
+   "fieldtype": "Small Text",
+   "label": "Last Error",
+   "read_only": 1
+  }
+ ],
+ "in_create": 1,
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-02 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "shopify",
+ "name": "Shopify Product Image",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager"
+  },
+  {
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Shopify Catalogue Manager"
+  },
+  {
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Shopify Image Reviewer"
+  }
+ ],
+ "read_only": 1,
+ "search_fields": "product,item_name,status",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "title_field": "item_name",
+ "track_changes": 1
+}

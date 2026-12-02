@@ -28,6 +28,9 @@ from ecommerce_integrations.shopify.constants import (
 SNAPSHOT = "Shopify Catalogue Product"
 ROLE = "Shopify Catalogue Manager"
 ROLES = ("System Manager", ROLE)  # who may open the page and run its actions
+REVIEW_ROLE = "Shopify Image Reviewer"  # may open the page to approve or reject photos
+VIEW_ROLES = ROLES + (REVIEW_ROLE,)
+IMAGE = "Shopify Product Image"
 PAGE_LENGTH = 50
 PAGE_LENGTHS = (20, 50, 100, 500)
 EXPORT_LIMIT = 20000
@@ -54,6 +57,19 @@ BUCKETS = {
 	"no_stock": "p.product_id is not null and p.stock <= 0 and p.shopify_status = 'active'",
 	"price_diff": "p.product_id is not null and p.price_diffs > 0",
 	"needs_fix": "p.needs_fix = 1",
+	# in Shopify without a photo, and none found or on its way
+	"img_missing": "p.product_id is not null and p.disabled = 0 and ifnull(p.shopify_image, '') = ''"
+	" and p.img_active = 0",
+}
+
+# Photo sections: rows are photos (Shopify Product Image), not products
+IMAGE_BUCKETS = {
+	"img_review": "Checked",
+	"img_ready": "Approved",
+	"img_publishing": "Publishing",
+	"img_live": "Live",
+	"img_failed": "Failed",
+	"img_rejected": "Rejected",
 }
 
 # Column sorting: "<column>_<asc|desc>". Ties fall back to the name.
@@ -103,8 +119,12 @@ class Note(str):
 # ---------------------------------------------------------------------------
 
 
-def _check_access():
-	frappe.only_for(ROLES)
+def _check_access(roles=ROLES):
+	frappe.only_for(roles)
+
+
+def _can_manage() -> bool:
+	return bool(set(frappe.get_roles()) & set(ROLES))
 
 
 def ensure_role() -> None:
@@ -144,7 +164,8 @@ def _product_sql() -> str:
 			if(i.has_variants, ifnull(vs.price_diffs, 0),
 				if(lk.name is not null and json_value(sp.variant_prices, concat('$."', lk.variant_id, '"')) is not null and abs(json_value(sp.variant_prices, concat('$."', lk.variant_id, '"')) - {rate_i}) >= 1, 1, 0)) as price_diffs,
 			if(i.name in %(needs_fix)s, 1, 0) as needs_fix,
-			ifnull(rt.pending, 0) as pending
+			ifnull(rt.pending, 0) as pending,
+			ifnull(im.active, 0) as img_active, ifnull(im.waiting, 0) as img_waiting
 		from tabItem i
 		left join (
 			select if(ifnull(it.variant_of, '') = '', it.name, it.variant_of) as product,
@@ -186,6 +207,11 @@ def _product_sql() -> str:
 			where l.method = %(retry_method)s and l.status = 'Error'
 			group by 1
 		) rt on rt.product = i.name
+		left join (
+			select product, sum(status in ('Checked', 'Approved', 'Publishing', 'Live')) as active,
+				sum(status = 'Checked') as waiting
+			from `tab{IMAGE}` group by product
+		) im on im.product = i.name
 		where ifnull(i.variant_of, '') = ''
 	"""
 
@@ -291,10 +317,16 @@ def _only_shopify_where(filters: dict, values: dict) -> str:
 def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_desc", page_length=PAGE_LENGTH, with_counts=1):
 	"""One batch of rows. The page loads the next batch as the table is
 	scrolled to its end; counts are only needed with the first batch."""
-	_check_access()
+	_check_access(VIEW_ROLES)
 	filters = frappe.parse_json(filters) or {}
 	start = max(cint(start), 0)
 	page_length = cint(page_length) if cint(page_length) in PAGE_LENGTHS else PAGE_LENGTH
+	if not _can_manage():  # photo reviewers only see the photo sections
+		bucket = bucket if bucket in IMAGE_BUCKETS else "img_review"
+		counts = _image_counts(filters) if cint(with_counts) else None
+		rows = _image_rows(bucket, filters, start, page_length)
+		return {"rows": rows, "total": counts.get(bucket, 0) if counts else None, "counts": counts,
+			"start": start, "page_length": page_length}
 	base, where, values = _context(filters)
 	only_values = {}
 	_only_shopify_where(filters, only_values)
@@ -313,8 +345,11 @@ def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_de
 				only_values,
 			)[0][0]
 		)
+		counts.update(_image_counts(filters))
 
-	if bucket == "only_shopify":
+	if bucket in IMAGE_BUCKETS:
+		rows = _image_rows(bucket, filters, start, page_length)
+	elif bucket == "only_shopify":
 		rows = frappe.db.sql(
 			f"""select sp.name as product_id, sp.title as item_name, sp.status as shopify_status,
 				sp.published, sp.image as shopify_image, sp.variants_count as variants,
@@ -345,6 +380,49 @@ def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_de
 	}
 
 
+def _image_where(filters: dict, values: dict) -> str:
+	conds = []
+	if filters.get("search"):
+		values["search"] = f"%{cstr(filters['search']).strip()}%"
+		conds.append("(pi.product like %(search)s or pi.item_name like %(search)s)")
+	for key in ("brand", "item_group", "gender"):
+		if filters.get(key) and frappe.db.has_column("Item", key):
+			values[key] = filters[key]
+			conds.append(f"it.`{key}` = %({key})s")
+	return " and ".join(conds) or "1 = 1"
+
+
+def _image_counts(filters: dict) -> dict:
+	values = {}
+	where = _image_where(filters, values)
+	by_status = dict(
+		frappe.db.sql(
+			f"""select pi.status, count(*) from `tab{IMAGE}` pi join tabItem it on it.name = pi.product
+			where {where} group by pi.status""",
+			values,
+		)
+	)
+	return {key: cint(by_status.get(status)) for key, status in IMAGE_BUCKETS.items()}
+
+
+def _image_rows(bucket, filters, start, page_length) -> list:
+	values = {"status": IMAGE_BUCKETS[bucket], "start": start}
+	where = _image_where(filters, values)
+	# newest decisions first where a decision was made; the review queue by product
+	order = "pi.product, pi.view_index" if bucket in ("img_review", "img_ready") else "pi.modified desc"
+	return frappe.db.sql(
+		f"""select pi.name, pi.product, pi.item_name, pi.status, pi.view, pi.view_index, pi.source,
+			pi.width, pi.height, pi.thumb_url, pi.source_url, pi.check_result, pi.reject_reason,
+			pi.decided_by, pi.decided_at, pi.last_error, pi.attempts, pi.next_try_at, pi.live_at,
+			pi.shopify_product_id, pi.ai_verdict, it.brand
+		from `tab{IMAGE}` pi join tabItem it on it.name = pi.product
+		where pi.status = %(status)s and {where}
+		order by {order} limit %(start)s, {cint(page_length)}""",
+		values,
+		as_dict=1,
+	)
+
+
 def _add_store_stock(rows) -> None:
 	"""Per-store stock for the visible products (shown on hover / in the panel)."""
 	codes = [r.item_code for r in rows if r.item_code]
@@ -371,7 +449,7 @@ def _add_store_stock(rows) -> None:
 @frappe.whitelist()
 def get_meta():
 	"""Filter options and page facts, read once when the page opens."""
-	_check_access()
+	_check_access(VIEW_ROLES)
 	from ecommerce_integrations.shopify import activity
 
 	setting = _setting()
@@ -402,7 +480,20 @@ def get_meta():
 		snapshot=_snapshot_state(),
 		job=_get_job(),
 		activities=activity.current(),
+		can_manage=_can_manage(),
+		images=_images_state(setting),
 	)
+
+
+def _images_state(setting) -> dict:
+	from ecommerce_integrations.shopify import images
+
+	return {
+		"enabled": images.is_enabled(setting),
+		"trial": images.trial_mode(setting),
+		"per_product": images.photos_per_product(setting),
+		"sources": frappe.get_all("Shopify Image Source", filters={"enabled": 1}, pluck="brand"),
+	}
 
 
 def _price_sync_state(setting) -> dict:
@@ -428,7 +519,7 @@ def _snapshot_state() -> dict:
 
 @frappe.whitelist()
 def get_product_detail(item_code):
-	_check_access()
+	_check_access(VIEW_ROLES)
 	item = frappe.db.get_value(
 		"Item",
 		item_code,
@@ -521,7 +612,25 @@ def get_product_detail(item_code):
 		"Ecommerce Item", {"erpnext_item_code": item_code, "integration": MODULE_NAME}, "integration_item_code"
 	)
 	snapshot = frappe.db.get_value(SNAPSHOT, product_id, "*", as_dict=1) if product_id else None
-	return {"item": item, "variants": variants, "product_id": product_id, "shopify": snapshot}
+	return {
+		"item": item,
+		"variants": variants,
+		"product_id": product_id,
+		"shopify": snapshot,
+		"images": frappe.get_all(
+			IMAGE,
+			filters={"product": item_code},
+			fields=["name", "status", "view", "thumb_url", "source_url", "width", "height", "reject_reason", "last_error", "check_result"],
+			order_by="field(status, 'Live', 'Publishing', 'Approved', 'Checked', 'Failed', 'Rejected', 'Removed'), view_index",
+		),
+		"image_events": frappe.get_all(
+			"Shopify Image Event",
+			filters={"product": item_code},
+			fields=["at", "event", "actor", "actor_type", "details", "image"],
+			order_by="at desc, creation desc",
+			limit=20,
+		),
+	}
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +753,7 @@ def start_refresh():
 
 @frappe.whitelist()
 def get_status():
-	_check_access()
+	_check_access(VIEW_ROLES)
 	from ecommerce_integrations.shopify import activity
 
 	return {"job": _get_job(), "snapshot": _snapshot_state(), "activities": activity.current()}
@@ -656,6 +765,8 @@ JOB_LABELS = {
 	"publish": "Publishing",
 	"import": "Importing from Shopify",
 	"prices": "Updating prices",
+	"find_images": "Looking for photos",
+	"publish_images": "Publishing photos",
 }
 
 
@@ -837,6 +948,76 @@ def update_prices(item_codes=None, bucket=None, filters=None):
 	return _start_job("prices", _resolve_targets(item_codes, bucket, filters))
 
 
+def _require_images():
+	from ecommerce_integrations.shopify import images
+
+	if not images.is_enabled():
+		frappe.throw(_("Turn on \"Product images\" in Shopify Setting first."), title=_("Product images"))
+
+
+def _resolve_images(names, bucket, filters) -> list:
+	if names:
+		return [cstr(n) for n in frappe.parse_json(names) if n][:BULK_LIMIT]
+	if bucket not in IMAGE_BUCKETS:
+		frappe.throw(_("Choose the photos first."))
+	values = {"status": IMAGE_BUCKETS[bucket]}
+	where = _image_where(frappe.parse_json(filters) or {}, values)
+	return frappe.db.sql_list(
+		f"""select pi.name from `tab{IMAGE}` pi join tabItem it on it.name = pi.product
+		where pi.status = %(status)s and {where} order by pi.product, pi.view_index limit {BULK_LIMIT}""",
+		values,
+	)
+
+
+@frappe.whitelist()
+def find_images(item_codes=None, bucket=None, filters=None):
+	"""Look photos up on the brands' image servers (background job)."""
+	_check_access()
+	_require_images()
+	return _start_job("find_images", _resolve_targets(item_codes, bucket, filters))
+
+
+@frappe.whitelist()
+def publish_images(names=None, bucket=None, filters=None):
+	"""Send approved photos to Shopify by address (background job)."""
+	from ecommerce_integrations.shopify import images
+
+	_check_access()
+	_require_images()
+	if images.trial_mode():
+		frappe.throw(_("Trial mode is on in Shopify Setting: photos are found and reviewed, but not published."))
+	return _start_job("publish_images", _resolve_images(names, bucket, filters))
+
+
+@frappe.whitelist()
+def approve_images(names=None, bucket=None, filters=None):
+	from ecommerce_integrations.shopify import images
+
+	_check_access(VIEW_ROLES)
+	_require_images()
+	return {"done": images.approve(_resolve_images(names, bucket, filters))}
+
+
+@frappe.whitelist()
+def reject_images(reason=None, names=None, bucket=None, filters=None):
+	from ecommerce_integrations.shopify import images
+
+	_check_access(VIEW_ROLES)
+	_require_images()
+	if not cstr(reason).strip():
+		frappe.throw(_("Say why the photo is rejected."))
+	return {"done": images.reject(_resolve_images(names, bucket, filters), reason)}
+
+
+@frappe.whitelist()
+def retry_images(names=None, bucket=None, filters=None):
+	from ecommerce_integrations.shopify import images
+
+	_check_access()
+	_require_images()
+	return {"done": images.retry(_resolve_images(names, bucket, filters))}
+
+
 @frappe.whitelist()
 def stop_job():
 	_check_access()
@@ -855,6 +1036,8 @@ def run_job(kind: str, targets: list):
 		"publish": _publish_product,
 		"import": _import_product,
 		"prices": _update_product_prices,
+		"find_images": _find_images,
+		"publish_images": _publish_image,
 	}[kind]
 	cache = frappe.cache()
 	# The caller passed the role check when the job was queued; items and links
@@ -865,6 +1048,7 @@ def run_job(kind: str, targets: list):
 	from ecommerce_integrations.shopify import activity
 
 	job = cache.get_value(JOB_KEY) or {}
+	frappe.flags.shopify_image_actor = job.get("user")  # photo history records who asked
 	job.update({"status": "running", "running_since": now()})
 	cache.set_value(JOB_KEY, job)
 	activity.start("catalogue_job", _(JOB_LABELS.get(kind, kind)), total=len(targets), queue=job.get("queue", "long"))
@@ -908,11 +1092,48 @@ def run_job(kind: str, targets: list):
 		job["status"] = "finished"
 
 	frappe.flags.in_shopify_item_upload = False
+	if kind == "publish_images" and job.get("ok"):
+		_follow_published_photos()
+	frappe.flags.shopify_image_actor = None
 	activity.finish("catalogue_job")
 	job["current"] = None
 	job["finished_at"] = now()
 	cache.set_value(JOB_KEY, job)
 	frappe.publish_realtime("shopify_catalogue_job", job, user=job.get("user"))
+
+
+def _find_images(item_code: str) -> str:
+	from ecommerce_integrations.shopify import images
+
+	try:
+		return images.find_for_product(item_code)
+	except (images.NothingToDo, images.SourceUnavailable) as e:
+		raise SkipProduct(cstr(e))
+
+
+def _publish_image(name: str) -> str:
+	from ecommerce_integrations.shopify import images
+
+	product, view = frappe.db.get_value(IMAGE, name, ["product", "view"]) or (name, "")
+	try:
+		return f"{product} · {view}: " + images.publish(name, wait=False)
+	except images.NothingToDo as e:
+		raise SkipProduct(f"{product} · {view}: {e}")
+	except images.ImageFailed as e:
+		raise images.ImageFailed(f"{product} · {view}: {e}")
+
+
+def _follow_published_photos() -> None:
+	"""Shopify downloads the photos in the background: read the outcome once
+	before the job ends (the 15-minute schedule follows up the rest)."""
+	from ecommerce_integrations.shopify import images
+
+	time.sleep(8)
+	try:
+		temp_shopify_session(images.poll_all)()
+		frappe.db.commit()
+	except Exception:
+		frappe.db.rollback()
 
 
 def _record(job: dict, target: str, outcome: str, note) -> None:

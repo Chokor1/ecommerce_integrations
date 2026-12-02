@@ -1,0 +1,776 @@
+"""Product images for Shopify: find by item code, check, review, publish by address.
+
+Photos are never stored in ISOFT ERP. To check one, its bytes are read into
+memory (size, picture fingerprint) and dropped; Shopify is given the photo's
+web address and downloads and hosts it itself. What stays here is a record per
+photo (Shopify Product Image) and an append-only history (Shopify Image Event):
+where it came from, how it was checked, who approved it, what Shopify did.
+
+Statuses: Found -> Checked (waits for review) -> Approved -> Publishing -> Live,
+plus Failed, Rejected and Removed. A rejected address is never proposed again
+for that product, and a photo is never sent to Shopify twice.
+
+Brand sources (Shopify Image Source) map an item code to the brand's photo
+addresses, e.g. Puma 78481521 = style 784815, colour 21.
+"""
+
+import hashlib
+import io
+import json
+import re
+import time
+
+import frappe
+import requests
+from frappe import _
+from frappe.utils import add_to_date, cint, cstr, get_datetime, now, now_datetime
+
+from ecommerce_integrations.shopify.constants import MODULE_NAME, SETTING_DOCTYPE
+
+IMAGE = "Shopify Product Image"
+EVENT = "Shopify Image Event"
+SOURCE = "Shopify Image Source"
+REVIEW_ROLE = "Shopify Image Reviewer"
+
+SIZE = 2000  # pixels asked from the brand server for Shopify
+THUMB = 360  # pixels for the review grid (loaded by the browser, not by the ERP)
+MAX_BYTES = 15 * 1024 * 1024
+ACTIVE = ("Checked", "Approved", "Publishing", "Live")
+SOURCE_PAUSE_AFTER = 5  # failures in a row
+SOURCE_PAUSE_MINUTES = 60
+MAX_PUBLISH_ATTEMPTS = 3
+RETRY_CODES = {"IMAGE_DOWNLOAD_FAILURE", "GENERIC_FILE_DOWNLOAD_FAILURE", "MEDIA_TIMEOUT_ERROR", "UNKNOWN"}
+NOT_FOUND_RECHECK_DAYS = 7
+USER_AGENT = "ISOFT-ERP product image check"
+
+
+class NothingToDo(Exception):
+	"""Nothing to find, check or publish for this one (no photo, no source, trial mode...)."""
+
+
+class SourceUnavailable(Exception):
+	"""A brand image server isn't answering; it is paused after repeated failures."""
+
+
+class ShopWideError(Exception):
+	"""Shopify itself is failing (rate limit, outage, access): stop the run."""
+
+
+class ImageFailed(Exception):
+	"""Shopify refused or couldn't process this photo; the record says why."""
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+
+def _setting():
+	return frappe.get_cached_doc(SETTING_DOCTYPE)
+
+
+def is_enabled(setting=None) -> bool:
+	return bool(cint((setting or _setting()).get("enable_product_images")))
+
+
+def trial_mode(setting=None) -> bool:
+	return bool(cint((setting or _setting()).get("image_trial_mode")))
+
+
+def photos_per_product(setting=None) -> int:
+	return max(1, min(4, cint((setting or _setting()).get("images_per_product")) or 4))
+
+
+def min_size(setting=None) -> int:
+	return cint((setting or _setting()).get("image_min_size")) or 800
+
+
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+
+DEFAULT_SOURCES = [
+	{
+		"brand": "Puma",
+		"code_pattern": r"^(?P<style>\d{6})(?P<color>\d{2})$",
+		"url_template": "https://images.puma.com/image/upload/f_jpg,q_auto,b_rgb:fafafa,w_{size},h_{size}/global/{style}/{color}/{view}fnd/PNA/fmt/png",
+		"views": "main=\nside=sv01/\nmodel=mod01/\nback=bv/",
+		"max_size": 2000,
+		"notes": "Item code = 6-digit style + 2-digit colour (78481521). An unknown code answers 404 (with a 'Picture coming soon' image). Codes 999999xx and 12345601 are junk test pictures in Puma's library.",
+	},
+	{
+		"brand": "Tommy",
+		"code_pattern": r"^(?P<style>[A-Z0-9]{10})(?P<color>[A-Z0-9]{3})$",
+		"url_template": "https://tommy-europe.scene7.com/is/image/TommyEurope/{style}_{color}_{view}?wid={size}&fmt=jpg&qlt=90",
+		"views": "main=main\nalternate 1=alternate1\nalternate 2=alternate2\ndetail=detail",
+		"max_size": 2000,
+		"notes": "Item code = 10-character style + 3-character colour (UM0UM033790WG). An unknown code answers 403.",
+	},
+	{
+		"brand": "CK",
+		"code_pattern": r"^(?P<style>[A-Z0-9]{10})(?P<color>[A-Z0-9]{3})$",
+		"url_template": "https://calvinklein-eu.scene7.com/is/image/CalvinKleinEU/{style}_{color}_{view}?wid={size}&fmt=jpg&qlt=90",
+		"views": "main=main\nalternate 1=alternate1\nalternate 2=alternate2\ndetail=detail",
+		"max_size": 1500,
+		"notes": "Calvin Klein. Item code = 10-character style + 3-character colour. Only the EU image server answers, at most 1500 px (bigger answers 403).",
+	},
+]
+
+
+def ensure_setup(sources=True) -> None:
+	"""Reviewer role, and the known brand image sources (only if missing:
+	changes made in the ERP are kept)."""
+	if not frappe.db.exists("Role", REVIEW_ROLE):
+		frappe.get_doc({"doctype": "Role", "role_name": REVIEW_ROLE, "desk_access": 1}).insert(ignore_permissions=True)
+	if not sources or not frappe.db.table_exists(SOURCE):
+		return
+	for row in DEFAULT_SOURCES:
+		if not frappe.db.exists(SOURCE, row["brand"]):
+			frappe.get_doc(dict(row, doctype=SOURCE, enabled=1)).insert(ignore_permissions=True)
+			continue
+		# early copies (dev only): pattern mangled by the HTML filter, a probe
+		# code that is a real (junk) Puma picture, no size limit
+		saved = frappe.db.get_value(SOURCE, row["brand"], ["code_pattern", "placeholder_probe_code", "max_size"], as_dict=1)
+		fixes = {}
+		if "&lt;" in cstr(saved.code_pattern):
+			fixes["code_pattern"] = row["code_pattern"]
+		if saved.placeholder_probe_code == "99999999":
+			fixes["placeholder_probe_code"] = None
+		if not cint(saved.max_size) or cint(saved.max_size) > row["max_size"]:
+			fixes["max_size"] = row["max_size"]  # never above what the server gives
+		if fixes:
+			frappe.db.set_value(SOURCE, row["brand"], fixes, update_modified=False)
+
+
+# ---------------------------------------------------------------------------
+# Audit
+# ---------------------------------------------------------------------------
+
+
+def log_event(event, product=None, image=None, details=None, cost=0, actor_type=None) -> None:
+	"""Append to the history. A job started by a person records that person."""
+	started_by = frappe.flags.shopify_image_actor
+	user = started_by or frappe.session.user
+	if not actor_type:
+		# a click in the browser is a person, even as Administrator; schedules
+		# and background tasks are jobs (recording who started them, if anyone)
+		in_browser = bool(getattr(frappe.local, "request", None))
+		actor_type = "Person" if not started_by and (in_browser or user not in ("Administrator", "Guest")) else "Job"
+	if details is not None and not isinstance(details, str):
+		details = json.dumps(details, default=str, ensure_ascii=False)
+	frappe.get_doc(
+		{
+			"doctype": EVENT,
+			"at": now(),
+			"event": event,
+			"product": product,
+			"image": image,
+			"actor": user,
+			"actor_type": actor_type,
+			"details": details,
+			"cost": cost or 0,
+		}
+	).insert(ignore_permissions=True)
+
+
+def _set(rec, **values) -> None:
+	for key, value in values.items():
+		rec.set(key, value)
+	rec.flags.ignore_permissions = True
+	rec.save()
+
+
+# ---------------------------------------------------------------------------
+# Brand sources
+# ---------------------------------------------------------------------------
+
+
+def _sources() -> dict:
+	return {
+		cstr(s.brand).strip().lower(): s
+		for s in frappe.get_all(
+			SOURCE,
+			filters={"enabled": 1},
+			fields=["name", "brand", "code_pattern", "url_template", "max_size", "views", "placeholder_probe_code", "paused_until", "failures_in_a_row"],
+		)
+	}
+
+
+def views_of(source) -> list:
+	"""[(view name, value in the address)], main photo first."""
+	views = []
+	for line in cstr(source.views).splitlines():
+		if line.strip():
+			name, _sep, token = line.strip().partition("=")
+			views.append((name.strip(), token.strip()))
+	return views
+
+
+def match_source(item):
+	"""(source, {"style", "color"}) for the item, or (None, reason)."""
+	source = _sources().get(cstr(item.brand).strip().lower())
+	if not source:
+		return None, _("No image source for brand {0}").format(item.brand or _("(none)"))
+	found = re.match(source.code_pattern, cstr(item.name))
+	if not found:
+		return None, _("Item code doesn't follow the {0} pattern").format(source.brand)
+	return source, found.groupdict()
+
+
+def build_url(source, codes, token, size=SIZE) -> str:
+	size = min(size, cint(source.get("max_size")) or SIZE)
+	return source.url_template.format(style=codes.get("style", ""), color=codes.get("color", ""), view=token, size=size)
+
+
+def _url_hash(url) -> str:
+	return hashlib.sha1(url.encode()).hexdigest()
+
+
+def _check_source(source) -> None:
+	if source.paused_until and get_datetime(source.paused_until) > now_datetime():
+		raise SourceUnavailable(
+			_("{0}'s image server isn't answering; paused until {1}").format(
+				source.brand, get_datetime(source.paused_until).strftime("%H:%M")
+			)
+		)
+
+
+def _source_failed(source, error) -> None:
+	failures = cint(frappe.db.get_value(SOURCE, source.name, "failures_in_a_row")) + 1
+	values = {"failures_in_a_row": failures}
+	if failures >= SOURCE_PAUSE_AFTER:
+		values["paused_until"] = add_to_date(now_datetime(), minutes=SOURCE_PAUSE_MINUTES)
+		log_event("source_paused", details={"source": source.name, "error": cstr(error)[:300], "until": values["paused_until"]})
+	frappe.db.set_value(SOURCE, source.name, values, update_modified=False)
+
+
+def _source_ok(source) -> None:
+	if cint(source.failures_in_a_row):
+		frappe.db.set_value(SOURCE, source.name, {"failures_in_a_row": 0, "paused_until": None}, update_modified=False)
+		source.failures_in_a_row = 0
+
+
+# ---------------------------------------------------------------------------
+# Reading and checking a photo (memory only)
+# ---------------------------------------------------------------------------
+
+
+def fetch(url):
+	"""(HTTP status, content type, bytes): the photo is read into memory only."""
+	with requests.get(url, stream=True, timeout=(5, 25), headers={"User-Agent": USER_AGENT}) as response:
+		ctype = cstr(response.headers.get("content-type")).lower()
+		if response.status_code != 200:
+			return response.status_code, ctype, b""
+		data = bytearray()
+		for chunk in response.iter_content(65536):
+			data += chunk
+			if len(data) > MAX_BYTES:
+				break
+		return 200, ctype, bytes(data)
+
+
+def _placeholder(source, token, size) -> str:
+	"""Fingerprint of the stand-in picture the brand returns for unknown codes
+	(Puma sends a beach sunset), for this view and size. Cached for a day."""
+	if not source.placeholder_probe_code:
+		return ""
+	key = f"shopify_images:placeholder:{source.name}:{token}:{size}"
+	cached = frappe.cache().get_value(key, expires=True)
+	if cached is not None:
+		return cached
+	pattern = re.compile(source.code_pattern)
+	codes = pattern.match(source.placeholder_probe_code)
+	fingerprint = ""
+	if codes:
+		try:
+			status, ctype, data = fetch(build_url(source, codes.groupdict(), token, size))
+			if status == 200 and ctype.startswith("image/"):
+				fingerprint = hashlib.md5(data).hexdigest()
+		except requests.RequestException:
+			return ""  # try again next time; don't cache a failure
+	frappe.cache().set_value(key, fingerprint, expires_in_sec=86400)
+	return fingerprint
+
+
+def inspect(data, ctype, setting=None, placeholder="") -> dict:
+	"""Technical check of a photo held in memory."""
+	if not ctype.startswith("image/") or len(data) < 1024:
+		return {"ok": False, "reason": _("Not an image")}
+	fingerprint = hashlib.md5(data).hexdigest()
+	if placeholder and fingerprint == placeholder:
+		return {"ok": False, "placeholder": True, "reason": _("The brand's stand-in picture, not a product photo")}
+	try:
+		from PIL import Image
+
+		width, height = Image.open(io.BytesIO(data)).size
+	except Exception:
+		return {"ok": False, "reason": _("Not a readable image"), "fingerprint": fingerprint}
+	result = {"ok": True, "width": width, "height": height, "bytes": len(data), "fingerprint": fingerprint}
+	smallest = min_size(setting)
+	if min(width, height) < smallest:
+		result.update(ok=False, reason=_("Too small: {0} × {1} px (at least {2})").format(width, height, smallest))
+	return result
+
+
+# ---------------------------------------------------------------------------
+# Find
+# ---------------------------------------------------------------------------
+
+
+def shopify_product_id(product) -> str:
+	return frappe.db.get_value(
+		"Ecommerce Item",
+		{"erpnext_item_code": product, "integration": MODULE_NAME, "variant_of": ["is", "not set"]},
+		"integration_item_code",
+	)
+
+
+def find_for_product(product, setting=None) -> str:
+	"""Look the product's photos up on its brand's image server, check each one
+	and record it. Raises NothingToDo / SourceUnavailable."""
+	setting = setting or frappe.get_doc(SETTING_DOCTYPE)
+	item = frappe.db.get_value("Item", product, ["name", "item_name", "brand", "variant_of"], as_dict=1)
+	if not item:
+		raise NothingToDo(_("Item {0} not found").format(product))
+	if item.variant_of:  # photos belong to the product (one colour of a style)
+		item = frappe.db.get_value("Item", item.variant_of, ["name", "item_name", "brand", "variant_of"], as_dict=1)
+
+	source, codes = match_source(item)
+	if not source:
+		raise NothingToDo(codes)
+	_check_source(source)
+
+	known = set(frappe.get_all(IMAGE, filters={"product": item.name}, pluck="url_hash"))
+	product_id = shopify_product_id(item.name)
+	added, rejected, new_views = 0, 0, 0
+	for index, (view, token) in enumerate(views_of(source)[: photos_per_product(setting)]):
+		url = build_url(source, codes, token)
+		if _url_hash(url) in known:
+			continue  # looked at before (rejected ones are never proposed again)
+		new_views += 1
+		try:
+			status, ctype, data = fetch(url)
+		except requests.RequestException as e:
+			_source_failed(source, e)
+			raise SourceUnavailable(_("{0}'s image server didn't answer: {1}").format(source.brand, cstr(e)[:120]))
+		if status >= 500:
+			_source_failed(source, status)
+			raise SourceUnavailable(_("{0}'s image server answered {1}").format(source.brand, status))
+		_source_ok(source)
+
+		check = inspect(data, ctype, setting, _placeholder(source, token, SIZE)) if status == 200 else None
+		if status != 200 or check.get("placeholder"):
+			if index == 0:
+				log_event("not_found", product=item.name, details={"source": source.name, "address": url, "http": status})
+				raise NothingToDo(_("No photo on {0}'s image server for this code").format(source.brand))
+			continue  # this view doesn't exist for the product
+
+		if check["ok"]:
+			duplicate = frappe.db.get_value(
+				IMAGE,
+				{"fingerprint": check["fingerprint"], "product": ["!=", item.name], "status": ["not in", ["Rejected", "Removed"]]},
+				"product",
+			)
+			if duplicate:
+				check.update(ok=False, reason=_("Same photo as product {0}").format(duplicate))
+
+		rec = frappe.get_doc(
+			{
+				"doctype": IMAGE,
+				"product": item.name,
+				"item_name": item.item_name,
+				"status": "Checked" if check["ok"] else "Rejected",
+				"view": view,
+				"view_index": index,
+				"source": source.name,
+				"shopify_product_id": product_id,
+				"source_url": url,
+				"thumb_url": build_url(source, codes, token, THUMB),
+				"url_hash": _url_hash(url),
+				"width": check.get("width"),
+				"height": check.get("height"),
+				"bytes": check.get("bytes"),
+				"fingerprint": check.get("fingerprint"),
+				"check_result": _("Passed") if check["ok"] else check["reason"],
+				"reject_reason": None if check["ok"] else check["reason"],
+				"decided_by": None if check["ok"] else "Technical check",
+				"decided_at": None if check["ok"] else now(),
+			}
+		)
+		rec.insert(ignore_permissions=True)
+		log_event("found", product=item.name, image=rec.name, details={"source": source.name, "view": view, "address": url})
+		if check["ok"]:
+			log_event("checked", product=item.name, image=rec.name, details={"width": rec.width, "height": rec.height})
+			added += 1
+		else:
+			log_event("rejected", product=item.name, image=rec.name, details={"reason": check["reason"], "by": "Technical check"})
+			rejected += 1
+
+	if not new_views:
+		raise NothingToDo(_("Already looked up"))
+	if not added and not rejected:
+		raise NothingToDo(_("No new photos"))
+	note = _("{0} photos waiting for review").format(added)
+	if rejected:
+		note += " · " + _("{0} rejected by the technical check").format(rejected)
+	return note
+
+
+def products_missing_photos(limit=500) -> list:
+	"""Products in Shopify without a photo, whose brand has an image source,
+	not looked up in the last week, and without photos in progress."""
+	brands = [s.brand for s in _sources().values()]
+	if not brands:
+		return []
+	return frappe.db.sql_list(
+		f"""select i.name
+		from `tabEcommerce Item` e
+		join tabItem i on i.name = e.erpnext_item_code
+		left join `tabShopify Catalogue Product` sp on sp.name = e.integration_item_code
+		where e.integration = %(integration)s and ifnull(e.variant_of, '') = '' and i.disabled = 0
+			and ifnull(sp.image, '') = '' and i.brand in %(brands)s
+			and not exists (select 1 from `{'tab' + IMAGE}` pi where pi.product = i.name and pi.status in %(active)s)
+			and not exists (select 1 from `{'tab' + EVENT}` ev where ev.product = i.name and ev.event = 'not_found'
+				and ev.at > now() - interval {NOT_FOUND_RECHECK_DAYS} day)
+		order by i.name limit {cint(limit)}""",
+		{"integration": MODULE_NAME, "brands": tuple(brands), "active": ACTIVE},
+	)
+
+
+# ---------------------------------------------------------------------------
+# Review
+# ---------------------------------------------------------------------------
+
+
+def approve(names) -> int:
+	done = 0
+	for name in names:
+		rec = frappe.get_doc(IMAGE, name)
+		if rec.status != "Checked":
+			continue
+		_set(rec, status="Approved", decided_by=frappe.session.user, decided_at=now(), next_try_at=None)
+		log_event("approved", product=rec.product, image=rec.name)
+		done += 1
+	return done
+
+
+def reject(names, reason) -> int:
+	reason = cstr(reason).strip() or _("No reason given")
+	done = 0
+	for name in names:
+		rec = frappe.get_doc(IMAGE, name)
+		if rec.status not in ("Checked", "Approved", "Failed"):
+			continue  # a live photo is removed, not rejected
+		_set(rec, status="Rejected", decided_by=frappe.session.user, decided_at=now(), reject_reason=reason)
+		log_event("rejected", product=rec.product, image=rec.name, details={"reason": reason})
+		done += 1
+	return done
+
+
+def retry(names) -> int:
+	done = 0
+	for name in names:
+		rec = frappe.get_doc(IMAGE, name)
+		if rec.status != "Failed":
+			continue
+		_set(rec, status="Approved", next_try_at=None, attempts=0, last_error=None)
+		log_event("retry_requested", product=rec.product, image=rec.name)
+		done += 1
+	return done
+
+
+# ---------------------------------------------------------------------------
+# Shopify (GraphQL)
+# ---------------------------------------------------------------------------
+
+ADD_MEDIA = """
+mutation AddProductImage($product: ProductUpdateInput!, $media: [CreateMediaInput!]) {
+  productUpdate(product: $product, media: $media) {
+    product { id media(last: 1) { nodes { id status mediaContentType } } }
+    userErrors { field message }
+  }
+}"""
+
+MEDIA_STATUS = """
+query ProductImageStatus($ids: [ID!]!) {
+  nodes(ids: $ids) { id ... on MediaImage { status mediaErrors { code details message } } }
+}"""
+
+FILE_DELETE = """
+mutation RemoveFailedImage($ids: [ID!]!) {
+  fileDelete(fileIds: $ids) { deletedFileIds userErrors { field message } }
+}"""
+
+PRODUCT_DELETE_MEDIA = """
+mutation RemoveFailedProductImage($product: ID!, $ids: [ID!]!) {
+  productDeleteMedia(productId: $product, mediaIds: $ids) { deletedMediaIds mediaUserErrors { field message } }
+}"""
+
+
+def gid(kind, value) -> str:
+	value = cstr(value)
+	return value if value.startswith("gid://") else f"gid://shopify/{kind}/{value}"
+
+
+def graphql(query, variables) -> dict:
+	"""Run a GraphQL request in the current Shopify session, waiting out throttling.
+	(ShopifyAPI's own GraphQL client has no timeout and prints errors.)"""
+	from shopify.resources.graphql import GraphQL
+
+	client = GraphQL()  # endpoint + access token of the active session
+	headers = dict({"Accept": "application/json", "Content-Type": "application/json"}, **client.headers)
+	for attempt in range(6):
+		try:
+			response = requests.post(
+				client.endpoint, json={"query": query, "variables": variables}, headers=headers, timeout=(10, 60)
+			)
+		except requests.RequestException as e:
+			raise ShopWideError(_("Shopify didn't answer: {0}").format(cstr(e)[:120]))
+		code = response.status_code
+		if code == 429:
+			time.sleep(min(2 ** attempt, 10))
+			continue
+		if code in (401, 402, 403, 423) or code >= 500:
+			raise ShopWideError(_("Shopify answered {0}").format(code))
+		if code != 200:
+			raise ImageFailed(_("Shopify answered {0}: {1}").format(code, cstr(response.text)[:200]))
+		data = response.json() or {}
+		errors = data.get("errors") or []
+		if isinstance(errors, (str, dict)):
+			errors = [errors if isinstance(errors, dict) else {"message": errors}]
+		if any(cstr((e.get("extensions") or {}).get("code")) == "THROTTLED" for e in errors):
+			time.sleep(min(2 ** attempt, 10))
+			continue
+		if any(cstr((e.get("extensions") or {}).get("code")) == "ACCESS_DENIED" for e in errors):
+			raise ImageFailed(_("The Shopify app has no access for this: {0}").format(cstr(errors[0].get("message"))[:200]))
+		if errors:
+			raise ImageFailed("; ".join(cstr(e.get("message")) for e in errors)[:500])
+		return data.get("data") or {}
+	raise ShopWideError(_("Shopify kept asking us to slow down"))
+
+
+def _alt_text(rec) -> str:
+	return rec.item_name if not cint(rec.view_index) else f"{rec.item_name} ({rec.view})"
+
+
+def publish(name, wait=True) -> str:
+	"""Give Shopify the photo's address; Shopify downloads and hosts it."""
+	from ecommerce_integrations.shopify.connection import temp_shopify_session
+
+	rec = frappe.get_doc(IMAGE, name)
+	if rec.status != "Approved":
+		raise NothingToDo(_("Not approved ({0})").format(_(rec.status)))
+	if trial_mode():
+		raise NothingToDo(_("Trial mode is on: nothing is published"))
+	product_id = rec.shopify_product_id or shopify_product_id(rec.product)
+	if not product_id:
+		raise NothingToDo(_("The product isn't in Shopify yet"))
+
+	@temp_shopify_session
+	def send():
+		data = graphql(
+			ADD_MEDIA,
+			{
+				"product": {"id": gid("Product", product_id)},
+				"media": [{"originalSource": rec.source_url, "alt": _alt_text(rec), "mediaContentType": "IMAGE"}],
+			},
+		)
+		payload = data.get("productUpdate") or {}
+		errors = payload.get("userErrors") or []
+		if errors:
+			message = "; ".join(cstr(e.get("message")) for e in errors)[:500]
+			_set(rec, status="Failed", last_error=message, attempts=cint(rec.attempts) + 1)
+			log_event("failed", product=rec.product, image=rec.name, details={"stage": "send", "error": message})
+			frappe.db.commit()
+			raise ImageFailed(message)
+		nodes = (((payload.get("product") or {}).get("media") or {}).get("nodes")) or []
+		media_id = nodes[-1]["id"] if nodes else None
+		_set(rec, status="Publishing", shopify_media_id=media_id, shopify_product_id=product_id, attempts=cint(rec.attempts) + 1, last_error=None)
+		log_event("sent", product=rec.product, image=rec.name, details={"media": media_id, "address": rec.source_url})
+		frappe.db.commit()
+
+		# Shopify downloads the photo in the background: wait a little for the outcome
+		for pause in (2, 3, 5) if wait and media_id else ():
+			time.sleep(pause)
+			if _poll([rec.name]).get(rec.name) != "Publishing":
+				break
+
+	send()
+	status = frappe.db.get_value(IMAGE, rec.name, "status")
+	if status == "Failed":
+		raise ImageFailed(frappe.db.get_value(IMAGE, rec.name, "last_error"))
+	return {
+		"Live": _("Live in Shopify"),
+		"Publishing": _("Sent; Shopify is still processing it"),
+		"Approved": _("Shopify couldn't download it; will try again"),
+	}.get(status, status)
+
+
+def _poll(names) -> dict:
+	"""Read Shopify's status for published photos and move them on."""
+	recs = [frappe.get_doc(IMAGE, n) for n in names]
+	recs = [r for r in recs if r.status == "Publishing" and r.shopify_media_id]
+	if not recs:
+		return {}
+	data = graphql(MEDIA_STATUS, {"ids": [r.shopify_media_id for r in recs]})
+	nodes = {cstr(n.get("id")): n for n in (data.get("nodes") or []) if n}
+	result = {}
+	for rec in recs:
+		node = nodes.get(cstr(rec.shopify_media_id))
+		result[rec.name] = _apply_status(rec, node)
+	frappe.db.commit()
+	return result
+
+
+def _apply_status(rec, node) -> str:
+	if node is None:
+		_set(rec, status="Failed", last_error=_("Shopify no longer has this photo"))
+		log_event("failed", product=rec.product, image=rec.name, details={"stage": "processing", "error": "media not found"})
+		return "Failed"
+	status = node.get("status")
+	if status == "READY":
+		_set(rec, status="Live", live_at=now())
+		log_event("live", product=rec.product, image=rec.name, details={"media": rec.shopify_media_id})
+		return "Live"
+	if status != "FAILED":
+		return "Publishing"
+
+	errors = node.get("mediaErrors") or []
+	codes = {cstr(e.get("code")) for e in errors}
+	message = "; ".join(f"{e.get('code')}: {e.get('message') or e.get('details') or ''}".strip() for e in errors) or "FAILED"
+	_remove_media(rec)
+	if codes & RETRY_CODES and cint(rec.attempts) < MAX_PUBLISH_ATTEMPTS:
+		_set(
+			rec,
+			status="Approved",
+			shopify_media_id=None,
+			last_error=message,
+			next_try_at=add_to_date(now_datetime(), minutes=30 * cint(rec.attempts)),
+		)
+		log_event("failed_will_retry", product=rec.product, image=rec.name, details={"error": message, "attempt": rec.attempts})
+		return "Approved"
+	_set(rec, status="Failed", shopify_media_id=None, last_error=message)
+	log_event("failed", product=rec.product, image=rec.name, details={"stage": "processing", "error": message})
+	return "Failed"
+
+
+def _remove_media(rec) -> None:
+	"""Take a failed photo off the product so it doesn't sit there broken."""
+	media = rec.shopify_media_id
+	if not media:
+		return
+	try:
+		graphql(FILE_DELETE, {"ids": [media]})
+		return
+	except ImageFailed:
+		pass  # e.g. the app has no write_files access
+	try:
+		graphql(PRODUCT_DELETE_MEDIA, {"product": gid("Product", rec.shopify_product_id), "ids": [media]})
+	except ImageFailed as e:
+		log_event("cleanup_failed", product=rec.product, image=rec.name, details={"media": media, "error": cstr(e)})
+
+
+# ---------------------------------------------------------------------------
+# Scheduled runs
+# ---------------------------------------------------------------------------
+
+PUBLISH_JOB = "shopify.images.publish"
+FIND_JOB = "shopify.images.find"
+PUBLISH_BATCH = 200
+
+
+def _enqueue(method, job_name) -> None:
+	from ecommerce_integrations.shopify.catalogue import _catalogue_queue, _is_queued
+
+	if not _is_queued(job_name):
+		frappe.enqueue(method, queue=_catalogue_queue(), timeout=3 * 3600, job_name=job_name)
+
+
+def run_scheduled_publish() -> None:
+	"""Every 15 minutes (cron, default queue): if there is something to follow
+	or publish, hand it to the Shopify queue."""
+	setting = frappe.get_doc(SETTING_DOCTYPE)
+	if not is_enabled(setting) or not setting.is_enabled():
+		return
+	if frappe.db.exists(IMAGE, {"status": "Publishing"}) or (
+		not trial_mode(setting) and _due_for_publishing(limit=1)
+	):
+		_enqueue("ecommerce_integrations.shopify.images.publish_cycle", PUBLISH_JOB)
+
+
+def _due_for_publishing(limit=PUBLISH_BATCH) -> list:
+	return frappe.db.sql_list(
+		f"""select name from `{'tab' + IMAGE}`
+		where status = 'Approved' and (next_try_at is null or next_try_at <= now())
+		order by product, view_index limit {cint(limit)}"""
+	)
+
+
+def publish_cycle() -> None:
+	"""Follow photos Shopify is processing, then send approved ones that are due."""
+	from ecommerce_integrations.shopify.activity import Tracker
+	from ecommerce_integrations.shopify.connection import temp_shopify_session
+
+	setting = frappe.get_doc(SETTING_DOCTYPE)
+	if not is_enabled(setting) or not setting.is_enabled():
+		return
+	frappe.set_user("Administrator")
+	try:
+		temp_shopify_session(poll_all)()
+	except ShopWideError:
+		return
+	if trial_mode(setting):
+		return
+
+	due = _due_for_publishing()
+	sent = 0
+	with Tracker("images_publish", _("Publishing photos"), total=len(due), queue="shopify") as tracker:
+		for done, name in enumerate(due, 1):
+			try:
+				publish(name, wait=False)
+				sent += 1
+			except (NothingToDo, ImageFailed):
+				pass
+			except ShopWideError:
+				break
+			finally:
+				frappe.db.commit()
+			tracker.step(done)
+	if sent:
+		time.sleep(10)  # most photos are processed within seconds
+		try:
+			temp_shopify_session(poll_all)()
+		except ShopWideError:
+			pass
+
+
+def poll_all() -> None:
+	publishing = frappe.get_all(IMAGE, filters={"status": "Publishing"}, pluck="name", order_by="modified")
+	for i in range(0, len(publishing), 50):
+		_poll(publishing[i : i + 50])
+
+
+def run_nightly() -> None:
+	setting = frappe.get_doc(SETTING_DOCTYPE)
+	if is_enabled(setting) and cint(setting.get("image_find_nightly")):
+		_enqueue("ecommerce_integrations.shopify.images.find_cycle", FIND_JOB)
+
+
+def find_cycle() -> None:
+	"""Look up photos for products in Shopify that have none."""
+	from ecommerce_integrations.shopify.activity import Tracker
+
+	setting = frappe.get_doc(SETTING_DOCTYPE)
+	if not is_enabled(setting):
+		return
+	frappe.set_user("Administrator")
+	products = products_missing_photos()
+	with Tracker("images_find", _("Looking for photos"), total=len(products), queue="shopify") as tracker:
+		for done, product in enumerate(products, 1):
+			try:
+				find_for_product(product, setting)
+			except (NothingToDo, SourceUnavailable):
+				pass
+			frappe.db.commit()
+			tracker.step(done)
+			time.sleep(0.2)  # be polite to the brands' servers

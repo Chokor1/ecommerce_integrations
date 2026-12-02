@@ -70,7 +70,12 @@ doctype_js = {
 # ------------
 
 # before_install = "ecommerce_integrations.install.before_install"
-after_install = "ecommerce_integrations.shopify.catalogue.ensure_role"
+after_install = [
+	"ecommerce_integrations.shopify.catalogue.ensure_role",
+	"ecommerce_integrations.shopify.images.ensure_setup",
+]
+# brand image sources need their doctype, which exists only after the model sync
+after_migrate = ["ecommerce_integrations.shopify.images.ensure_setup"]
 
 
 before_uninstall = "ecommerce_integrations.uninstall.before_uninstall"
@@ -166,6 +171,10 @@ scheduler_events = {
 	"cron": {
 		# Every thirty minutes: send items that failed to reach Shopify on save
 		"*/30 * * * *": ["ecommerce_integrations.shopify.product.retry_pending_item_uploads"],
+		# Every fifteen minutes: follow photos Shopify is processing, publish approved ones
+		"*/15 * * * *": ["ecommerce_integrations.shopify.images.run_scheduled_publish"],
+		# Nightly: look up photos for products in Shopify without one (if turned on)
+		"30 2 * * *": ["ecommerce_integrations.shopify.images.run_nightly"],
 		# Every five minutes
 		"*/5 * * * *": [
 			"ecommerce_integrations.unicommerce.order.sync_new_orders",

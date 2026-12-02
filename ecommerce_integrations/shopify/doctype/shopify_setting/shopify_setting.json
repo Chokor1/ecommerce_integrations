@@ -41,6 +41,19 @@
   "default_sales_tax_account",
   "column_break_qibo",
   "default_shipping_charges_account",
+  "product_images_section",
+  "enable_product_images",
+  "image_trial_mode",
+  "image_find_nightly",
+  "column_break_product_images",
+  "images_per_product",
+  "image_min_size",
+  "product_images_ai_section",
+  "openai_api_key",
+  "image_ai_model",
+  "column_break_product_images_ai",
+  "image_ai_monthly_budget",
+  "image_auto_approve",
   "shopify_price_section",
   "sync_price_from_price_list",
   "shopify_price_list",
@@ -238,6 +251,91 @@
    "label": "Shopify Tax Account",
    "mandatory_depends_on": "eval:doc.enable_shopify",
    "options": "Shopify Tax Account"
+  },
+  {
+   "fieldname": "product_images_section",
+   "fieldtype": "Section Break",
+   "label": "Product Images"
+  },
+  {
+   "default": "0",
+   "description": "Finds each product's photos on the brand's image server by item code, checks them and, once approved in the Shopify Catalogue, publishes them to Shopify by web address. Photos are never stored in ISOFT ERP.",
+   "fieldname": "enable_product_images",
+   "fieldtype": "Check",
+   "label": "Find and publish product images"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.enable_product_images",
+   "description": "Photos are found, checked and reviewed, but nothing is sent to Shopify.",
+   "fieldname": "image_trial_mode",
+   "fieldtype": "Check",
+   "label": "Trial mode: never publish"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.enable_product_images",
+   "description": "Products in Shopify without a photo are looked up every night.",
+   "fieldname": "image_find_nightly",
+   "fieldtype": "Check",
+   "label": "Look for photos every night"
+  },
+  {
+   "fieldname": "column_break_product_images",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "4",
+   "depends_on": "eval:doc.enable_product_images",
+   "description": "Main photo plus views (back, model, detail). 1 to 4.",
+   "fieldname": "images_per_product",
+   "fieldtype": "Int",
+   "label": "Photos per product"
+  },
+  {
+   "default": "800",
+   "depends_on": "eval:doc.enable_product_images",
+   "description": "Photos narrower or shorter than this are rejected.",
+   "fieldname": "image_min_size",
+   "fieldtype": "Int",
+   "label": "Smallest photo (pixels)"
+  },
+  {
+   "depends_on": "eval:doc.enable_product_images",
+   "description": "The AI checks that each photo shows the right product in the right colour before it is approved.",
+   "fieldname": "product_images_ai_section",
+   "fieldtype": "Section Break",
+   "label": "AI Photo Check"
+  },
+  {
+   "fieldname": "openai_api_key",
+   "fieldtype": "Password",
+   "label": "OpenAI API Key",
+   "length": 255
+  },
+  {
+   "default": "gpt-5.6-luna",
+   "fieldname": "image_ai_model",
+   "fieldtype": "Data",
+   "label": "AI Model"
+  },
+  {
+   "fieldname": "column_break_product_images_ai",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "40",
+   "description": "AI checks stop for the rest of the month when this is reached.",
+   "fieldname": "image_ai_monthly_budget",
+   "fieldtype": "Float",
+   "label": "Monthly AI budget (USD)"
+  },
+  {
+   "default": "0",
+   "description": "Off: a person approves every photo in the Shopify Catalogue.",
+   "fieldname": "image_auto_approve",
+   "fieldtype": "Check",
+   "label": "Approve sure matches automatically"
   },
   {
    "fieldname": "shopify_price_section",
@@ -444,7 +542,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-23 12:38:05.728430",
+ "modified": "2026-12-02 08:00:49.755295",
  "modified_by": "Administrator",
  "module": "shopify",
  "name": "Shopify Setting",

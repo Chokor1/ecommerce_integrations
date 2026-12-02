@@ -4,7 +4,7 @@
  "docstatus": 0,
  "doctype": "Page",
  "idx": 0,
- "modified": "2026-11-16 12:53:36.131750",
+ "modified": "2026-12-02 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "shopify",
  "name": "shopify-catalogue",
@@ -16,6 +16,9 @@
   },
   {
    "role": "Shopify Catalogue Manager"
+  },
+  {
+   "role": "Shopify Image Reviewer"
   }
  ],
  "script": null,

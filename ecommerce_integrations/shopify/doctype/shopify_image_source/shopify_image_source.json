@@ -1,0 +1,127 @@
+{
+ "actions": [],
+ "autoname": "field:brand",
+ "creation": "2026-12-02 12:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "brand",
+  "enabled",
+  "code_pattern",
+  "url_template",
+  "max_size",
+  "views",
+  "placeholder_probe_code",
+  "column_break_1",
+  "paused_until",
+  "failures_in_a_row",
+  "notes"
+ ],
+ "fields": [
+  {
+   "description": "As written in the Item's Brand field",
+   "fieldname": "brand",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Brand",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Enabled"
+  },
+  {
+   "description": "Regular expression with named groups style and color, e.g. ^(?P<style>\\d{6})(?P<color>\\d{2})$",
+   "fieldname": "code_pattern",
+   "fieldtype": "Data",
+   "ignore_xss_filter": 1,
+   "label": "Item Code Pattern",
+   "reqd": 1
+  },
+  {
+   "description": "With {style}, {color}, {view} and {size}",
+   "fieldname": "url_template",
+   "fieldtype": "Small Text",
+   "ignore_xss_filter": 1,
+   "label": "Image Address",
+   "reqd": 1
+  },
+  {
+   "default": "2000",
+   "description": "The biggest photo this server gives. Calvin Klein refuses more than 1500 (it answers 403, as if the photo didn't exist).",
+   "fieldname": "max_size",
+   "fieldtype": "Int",
+   "label": "Largest size (px)"
+  },
+  {
+   "description": "One per line, in order, as name=value; the first is the main photo (e.g. main= or main=main)",
+   "fieldname": "views",
+   "fieldtype": "Small Text",
+   "ignore_xss_filter": 1,
+   "label": "Views",
+   "reqd": 1
+  },
+  {
+   "description": "Only for a server that answers an unknown code with a stand-in picture and status 200: an item code that surely doesn't exist, so that picture can be recognised. Leave empty when unknown codes answer 403/404 (Puma, Tommy and Calvin Klein do).",
+   "fieldname": "placeholder_probe_code",
+   "fieldtype": "Data",
+   "label": "Code That Does Not Exist"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Set automatically after repeated failures",
+   "fieldname": "paused_until",
+   "fieldtype": "Datetime",
+   "label": "Paused Until",
+   "read_only": 1
+  },
+  {
+   "fieldname": "failures_in_a_row",
+   "fieldtype": "Int",
+   "label": "Failures in a Row",
+   "read_only": 1
+  },
+  {
+   "fieldname": "notes",
+   "fieldtype": "Small Text",
+   "label": "Notes"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-02 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "shopify",
+ "name": "Shopify Image Source",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "create": 1,
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Shopify Catalogue Manager",
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "title_field": "brand",
+ "track_changes": 1
+}

@@ -545,3 +545,40 @@ body.scat-page .scat { --navbar-height: 0px; }
 }
 .scat-dialog p { margin: 0; color: var(--sc-text-2); line-height: 1.5; }
 .scat-dialog .scat-vtable { max-height: 320px; }
+
+/* ---- Product photos: review grid, drawer strip, history ---- */
+.scat-grid { padding: 12px; }
+.scat-grid-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.scat-grid-head .scat-toggle { height: 30px; }
+.scat-grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 12px; }
+.scat-icard { position: relative; display: flex; flex-direction: column; border: 1px solid var(--sc-line); border-radius: var(--sc-r); background: var(--sc-surface); overflow: hidden; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
+.scat-icard:hover { border-color: var(--sc-line-2); box-shadow: var(--sc-shadow); }
+.scat-icard.is-selected { border-color: var(--sc-accent); box-shadow: 0 0 0 2px var(--sc-accent-ring); }
+.scat-icard-img { position: relative; display: block; aspect-ratio: 1 / 1; min-height: 0; overflow: hidden; background: #fff; border-bottom: 1px solid var(--sc-line); }
+.scat-icard-img img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+.scat-icard-check { position: absolute; top: 8px; left: 8px; margin: 0; padding: 4px; border-radius: 6px; background: var(--sc-surface); box-shadow: var(--sc-shadow); line-height: 0; cursor: pointer; }
+.scat-icard-body { padding: 10px 12px 8px; display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.scat-icard-prod { all: unset; cursor: pointer; font-weight: 600; color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scat-icard-prod:hover { color: var(--sc-accent); text-decoration: underline; }
+.scat-icard-prod:focus-visible { box-shadow: 0 0 0 3px var(--sc-accent-ring); border-radius: 4px; }
+.scat-icard .scat-prod-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scat-icard .scat-sub { white-space: normal; }
+.scat-icard-acts { display: flex; gap: 6px; padding: 0 12px 12px; }
+.scat-icard-acts .scat-btn { flex: 1; justify-content: center; }
+.scat-icard.is-skel { cursor: default; }
+.scat-icard.is-skel .scat-icard-img,
+.scat-icard.is-skel .scat-icard-body span { background: linear-gradient(90deg, var(--sc-surface-3) 25%, var(--sc-surface-2) 50%, var(--sc-surface-3) 75%); background-size: 200% 100%; animation: scatShimmer 1.2s ease-in-out infinite; }
+.scat-icard.is-skel .scat-icard-body span { display: block; height: 10px; border-radius: 4px; margin: 3px 0; }
+.scat-icard.is-skel .scat-icard-body span + span { width: 60%; }
+
+.scat-dphotos { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; }
+.scat-dphoto { position: relative; display: block; aspect-ratio: 1 / 1; border: 1px solid var(--sc-line); border-radius: 6px; overflow: hidden; background: #fff; }
+.scat-dphoto img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.scat-dphoto .scat-pill { position: absolute; left: 4px; bottom: 4px; padding: 1px 7px; font-size: 11px; }
+.scat-hist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--sc-text-2); }
+.scat-hist li { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px; line-height: 1.4; }
+.scat-hist-when { color: var(--sc-text-3); white-space: nowrap; }
+
+/* photo reviewers only approve or reject */
+.scat.is-reviewer .scat-drawer-act,
+.scat.is-reviewer .scat-refresh { display: none; }
