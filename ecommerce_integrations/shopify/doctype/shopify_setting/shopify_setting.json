@@ -44,7 +44,6 @@
   "product_images_section",
   "enable_product_images",
   "image_trial_mode",
-  "image_find_nightly",
   "column_break_product_images",
   "images_per_product",
   "image_min_size",
@@ -54,6 +53,15 @@
   "column_break_product_images_ai",
   "image_ai_monthly_budget",
   "image_auto_approve",
+  "image_ai_min_confidence",
+  "product_images_auto_section",
+  "image_find_nightly",
+  "image_auto_in_stock",
+  "image_auto_enabled",
+  "column_break_product_images_auto",
+  "image_auto_in_shopify",
+  "image_auto_without_photo",
+  "image_auto_limit",
   "shopify_price_section",
   "sync_price_from_price_list",
   "shopify_price_list",
@@ -139,22 +147,6 @@
    "label": "Customer Settings"
   },
   {
-   "description": "Customer Group will set to selected group while syncing customers from Shopify",
-   "fieldname": "customer_group",
-   "fieldtype": "Link",
-   "label": "Customer Group",
-   "mandatory_depends_on": "eval:doc.enable_shopify",
-   "options": "Customer Group"
-  },
-  {
-   "description": "If individual warehouse are not mapped, the default warehouse is considered for transactions.",
-   "fieldname": "warehouse",
-   "fieldtype": "Link",
-   "label": "Default warehouse",
-   "mandatory_depends_on": "eval:doc.enable_shopify",
-   "options": "Warehouse"
-  },
-  {
    "description": "If Shopify does not have a customer in the order, then while syncing the orders, the system will consider the default customer for the order",
    "fieldname": "default_customer",
    "fieldtype": "Link",
@@ -164,6 +156,14 @@
   {
    "fieldname": "column_break_14",
    "fieldtype": "Column Break"
+  },
+  {
+   "description": "Customer Group will set to selected group while syncing customers from Shopify",
+   "fieldname": "customer_group",
+   "fieldtype": "Link",
+   "label": "Customer Group",
+   "mandatory_depends_on": "eval:doc.enable_shopify",
+   "options": "Customer Group"
   },
   {
    "fieldname": "company_dependent_settings_section",
@@ -207,6 +207,28 @@
    "mandatory_depends_on": "eval:doc.enable_shopify"
   },
   {
+   "depends_on": "eval:doc.sync_delivery_note==1",
+   "fieldname": "delivery_note_series",
+   "fieldtype": "Select",
+   "label": "Delivery Note Series",
+   "mandatory_depends_on": "eval:doc.sync_delivery_note"
+  },
+  {
+   "depends_on": "eval:doc.sync_sales_invoice==1",
+   "fieldname": "sales_invoice_series",
+   "fieldtype": "Select",
+   "label": "Sales Invoice Series",
+   "mandatory_depends_on": "eval:doc.sync_sales_invoice"
+  },
+  {
+   "depends_on": "add_shipping_as_item",
+   "fieldname": "shipping_item",
+   "fieldtype": "Link",
+   "label": "Shipping Item",
+   "mandatory_depends_on": "add_shipping_as_item",
+   "options": "Item"
+  },
+  {
    "fieldname": "column_break_27",
    "fieldtype": "Column Break"
   },
@@ -217,24 +239,29 @@
    "label": "Import Delivery Notes from Shopify on Shipment"
   },
   {
-   "depends_on": "eval:doc.sync_delivery_note==1",
-   "fieldname": "delivery_note_series",
-   "fieldtype": "Select",
-   "label": "Delivery Note Series",
-   "mandatory_depends_on": "eval:doc.sync_delivery_note"
-  },
-  {
    "default": "0",
    "fieldname": "sync_sales_invoice",
    "fieldtype": "Check",
    "label": "Import Sales Invoice from Shopify if Payment is marked"
   },
   {
-   "depends_on": "eval:doc.sync_sales_invoice==1",
-   "fieldname": "sales_invoice_series",
-   "fieldtype": "Select",
-   "label": "Sales Invoice Series",
-   "mandatory_depends_on": "eval:doc.sync_sales_invoice"
+   "default": "0",
+   "fieldname": "add_shipping_as_item",
+   "fieldtype": "Check",
+   "label": "Add Shipping Charge as an Item in Order"
+  },
+  {
+   "default": "0",
+   "description": "By default, tax rows are added per item, checking this will consolidate them.",
+   "fieldname": "consolidate_taxes",
+   "fieldtype": "Check",
+   "label": "Consolidate Taxes in Order"
+  },
+  {
+   "fieldname": "tax_category",
+   "fieldtype": "Link",
+   "label": "Tax Category",
+   "options": "Tax Category"
   },
   {
    "fieldname": "section_break_22",
@@ -251,6 +278,29 @@
    "label": "Shopify Tax Account",
    "mandatory_depends_on": "eval:doc.enable_shopify",
    "options": "Shopify Tax Account"
+  },
+  {
+   "fieldname": "section_break_zeoy",
+   "fieldtype": "Section Break",
+   "hide_border": 1
+  },
+  {
+   "description": "When no sales tax mapping is found this tax account will be used as the default account. This is only applied for Sales Tax. Any shipping related charges still need to be mapped separately.",
+   "fieldname": "default_sales_tax_account",
+   "fieldtype": "Link",
+   "label": "Default Sales Tax Account",
+   "options": "Account"
+  },
+  {
+   "fieldname": "column_break_qibo",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "When no shipping charge account mapping is found this account will be used as the default account.",
+   "fieldname": "default_shipping_charges_account",
+   "fieldtype": "Link",
+   "label": "Default Shipping Charges Account",
+   "options": "Account"
   },
   {
    "fieldname": "product_images_section",
@@ -271,14 +321,6 @@
    "fieldname": "image_trial_mode",
    "fieldtype": "Check",
    "label": "Trial mode: never publish"
-  },
-  {
-   "default": "0",
-   "depends_on": "eval:doc.enable_product_images",
-   "description": "Products in Shopify without a photo are looked up every night.",
-   "fieldname": "image_find_nightly",
-   "fieldtype": "Check",
-   "label": "Look for photos every night"
   },
   {
    "fieldname": "column_break_product_images",
@@ -332,10 +374,73 @@
   },
   {
    "default": "0",
-   "description": "Off: a person approves every photo in the Shopify Catalogue.",
+   "description": "Sure AI matches are approved and clear mismatches rejected without a person. Off: the AI only gives its opinion and a person approves every photo in the Shopify Catalogue.",
    "fieldname": "image_auto_approve",
    "fieldtype": "Check",
    "label": "Approve sure matches automatically"
+  },
+  {
+   "default": "85",
+   "description": "Below this, a photo the AI thinks matches still waits for a person.",
+   "fieldname": "image_ai_min_confidence",
+   "fieldtype": "Percent",
+   "label": "AI confidence needed to approve"
+  },
+  {
+   "collapsible": 0,
+   "depends_on": "eval:doc.enable_product_images",
+   "fieldname": "product_images_auto_section",
+   "fieldtype": "Section Break",
+   "label": "Automatic Photos"
+  },
+  {
+   "default": "0",
+   "depends_on": null,
+   "description": "Every night, products matching the choices below are looked up on their brand's image server and checked by the AI. Sure matches are approved only if \"Approve sure matches automatically\" is on; approved photos are published every 15 minutes unless trial mode is on.",
+   "fieldname": "image_find_nightly",
+   "fieldtype": "Check",
+   "label": "Get photos automatically every night"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.image_find_nightly",
+   "description": "Stock in the warehouses mapped to Shopify stores.",
+   "fieldname": "image_auto_in_stock",
+   "fieldtype": "Check",
+   "label": "Only products with stock"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.image_find_nightly",
+   "fieldname": "image_auto_enabled",
+   "fieldtype": "Check",
+   "label": "Only enabled products"
+  },
+  {
+   "fieldname": "column_break_product_images_auto",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.image_find_nightly",
+   "fieldname": "image_auto_in_shopify",
+   "fieldtype": "Check",
+   "label": "Only products already in Shopify"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.image_find_nightly",
+   "fieldname": "image_auto_without_photo",
+   "fieldtype": "Check",
+   "label": "Only products without a photo in Shopify"
+  },
+  {
+   "default": "200",
+   "depends_on": "eval:doc.image_find_nightly",
+   "description": "Keeps each night's AI spend predictable.",
+   "fieldname": "image_auto_limit",
+   "fieldtype": "Int",
+   "label": "Products per night"
   },
   {
    "fieldname": "shopify_price_section",
@@ -387,23 +492,34 @@
    "label": "Update Shopify Item after updating ERPNext item"
   },
   {
-   "depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
-   "fieldname": "shopify_warehouse_mapping",
-   "fieldtype": "Table",
-   "label": "Shopify Warehouse Mapping",
-   "mandatory_depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
-   "options": "Shopify Warehouse Mapping"
+   "fieldname": "column_break_34",
+   "fieldtype": "Column Break"
   },
   {
-   "depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
-   "fieldname": "fetch_shopify_locations",
-   "fieldtype": "Button",
-   "label": "Fetch Shopify Locations"
+   "default": "0",
+   "fieldname": "sync_new_item_as_active",
+   "fieldtype": "Check",
+   "label": "Sync New Items as Active"
+  },
+  {
+   "default": "0",
+   "description": "Caution: Only 3 attributes will be accepted by Shopify",
+   "fieldname": "upload_variants_as_items",
+   "fieldtype": "Check",
+   "label": "Upload ERPNext Variants as Shopify Items"
   },
   {
    "fieldname": "inventory_sync_section",
    "fieldtype": "Section Break",
    "label": "Inventory Sync"
+  },
+  {
+   "description": "If individual warehouse are not mapped, the default warehouse is considered for transactions.",
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Default warehouse",
+   "mandatory_depends_on": "eval:doc.enable_shopify",
+   "options": "Warehouse"
   },
   {
    "default": "0",
@@ -420,11 +536,32 @@
    "label": "Set products to Draft when they have no stock"
   },
   {
-   "default": "0",
-   "fieldname": "is_old_data_migrated",
-   "fieldtype": "Check",
-   "hidden": 1,
-   "label": "Is old data migrated"
+   "default": "60",
+   "depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
+   "fieldname": "inventory_sync_frequency",
+   "fieldtype": "Select",
+   "label": "Inventory Sync Frequency (In Minutes)",
+   "mandatory_depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
+   "options": "5\n10\n15\n30\n60"
+  },
+  {
+   "depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
+   "fieldname": "fetch_shopify_locations",
+   "fieldtype": "Button",
+   "label": "Fetch Shopify Locations"
+  },
+  {
+   "depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
+   "fieldname": "shopify_warehouse_mapping",
+   "fieldtype": "Table",
+   "label": "Shopify Warehouse Mapping",
+   "mandatory_depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
+   "options": "Shopify Warehouse Mapping"
+  },
+  {
+   "fieldname": "sync_old_orders_section",
+   "fieldtype": "Section Break",
+   "label": "Sync Old Orders"
   },
   {
    "default": "0",
@@ -433,9 +570,8 @@
    "label": "Sync Old Orders"
   },
   {
-   "fieldname": "sync_old_orders_section",
-   "fieldtype": "Section Break",
-   "label": "Sync Old Orders"
+   "fieldname": "column_break_45",
+   "fieldtype": "Column Break"
   },
   {
    "depends_on": "eval:doc.sync_old_orders",
@@ -452,17 +588,11 @@
    "mandatory_depends_on": "eval:doc.sync_old_orders"
   },
   {
-   "fieldname": "column_break_45",
-   "fieldtype": "Column Break"
-  },
-  {
-   "default": "60",
-   "depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
-   "fieldname": "inventory_sync_frequency",
-   "fieldtype": "Select",
-   "label": "Inventory Sync Frequency (In Minutes)",
-   "mandatory_depends_on": "eval:doc.update_erpnext_stock_levels_to_shopify",
-   "options": "5\n10\n15\n30\n60"
+   "default": "0",
+   "fieldname": "is_old_data_migrated",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Is old data migrated"
   },
   {
    "fieldname": "last_inventory_sync",
@@ -470,79 +600,12 @@
    "hidden": 1,
    "label": "Last Inventory Sync",
    "read_only": 1
-  },
-  {
-   "fieldname": "column_break_34",
-   "fieldtype": "Column Break"
-  },
-  {
-   "default": "0",
-   "description": "Caution: Only 3 attributes will be accepted by Shopify",
-   "fieldname": "upload_variants_as_items",
-   "fieldtype": "Check",
-   "label": "Upload ERPNext Variants as Shopify Items"
-  },
-  {
-   "default": "0",
-   "fieldname": "sync_new_item_as_active",
-   "fieldtype": "Check",
-   "label": "Sync New Items as Active"
-  },
-  {
-   "default": "0",
-   "fieldname": "add_shipping_as_item",
-   "fieldtype": "Check",
-   "label": "Add Shipping Charge as an Item in Order"
-  },
-  {
-   "depends_on": "add_shipping_as_item",
-   "fieldname": "shipping_item",
-   "fieldtype": "Link",
-   "label": "Shipping Item",
-   "mandatory_depends_on": "add_shipping_as_item",
-   "options": "Item"
-  },
-  {
-   "default": "0",
-   "description": "By default, tax rows are added per item, checking this will consolidate them.",
-   "fieldname": "consolidate_taxes",
-   "fieldtype": "Check",
-   "label": "Consolidate Taxes in Order"
-  },
-  {
-   "description": "When no sales tax mapping is found this tax account will be used as the default account. This is only applied for Sales Tax. Any shipping related charges still need to be mapped separately.",
-   "fieldname": "default_sales_tax_account",
-   "fieldtype": "Link",
-   "label": "Default Sales Tax Account",
-   "options": "Account"
-  },
-  {
-   "fieldname": "section_break_zeoy",
-   "fieldtype": "Section Break",
-   "hide_border": 1
-  },
-  {
-   "fieldname": "column_break_qibo",
-   "fieldtype": "Column Break"
-  },
-  {
-   "description": "When no shipping charge account mapping is found this account will be used as the default account.",
-   "fieldname": "default_shipping_charges_account",
-   "fieldtype": "Link",
-   "label": "Default Shipping Charges Account",
-   "options": "Account"
-  },
-  {
-   "fieldname": "tax_category",
-   "fieldtype": "Link",
-   "label": "Tax Category",
-   "options": "Tax Category"
   }
  ],
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-02 08:00:49.755295",
+ "modified": "2026-12-02 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "shopify",
  "name": "Shopify Setting",

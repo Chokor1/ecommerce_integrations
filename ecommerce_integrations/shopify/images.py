@@ -23,7 +23,7 @@ import time
 import frappe
 import requests
 from frappe import _
-from frappe.utils import add_to_date, cint, cstr, get_datetime, now, now_datetime
+from frappe.utils import add_to_date, cint, cstr, flt, get_datetime, get_first_day, now, now_datetime, nowdate, strip_html
 
 from ecommerce_integrations.shopify.constants import MODULE_NAME, SETTING_DOCTYPE
 
@@ -33,7 +33,7 @@ SOURCE = "Shopify Image Source"
 REVIEW_ROLE = "Shopify Image Reviewer"
 
 SIZE = 2000  # pixels asked from the brand server for Shopify
-THUMB = 360  # pixels for the review grid (loaded by the browser, not by the ERP)
+THUMB = 512  # pixels for the review grid (browser) and the AI check (read into memory)
 MAX_BYTES = 15 * 1024 * 1024
 ACTIVE = ("Checked", "Approved", "Publishing", "Live")
 SOURCE_PAUSE_AFTER = 5  # failures in a row
@@ -54,6 +54,15 @@ class SourceUnavailable(Exception):
 
 class ShopWideError(Exception):
 	"""Shopify itself is failing (rate limit, outage, access): stop the run."""
+
+
+class AIStop(Exception):
+	"""The AI check can't go on (no key, key refused, budget reached, quota):
+	photos stay To review for a person."""
+
+
+class AIStopped(ShopWideError):
+	"""A Catalogue job stops because the AI check can't go on."""
 
 
 class ImageFailed(Exception):
@@ -83,6 +92,27 @@ def photos_per_product(setting=None) -> int:
 
 def min_size(setting=None) -> int:
 	return cint((setting or _setting()).get("image_min_size")) or 800
+
+
+def ai_key(setting=None) -> str:
+	from frappe.utils.password import get_decrypted_password
+
+	if not (setting or _setting()).get("openai_api_key"):
+		return ""
+	return get_decrypted_password(SETTING_DOCTYPE, SETTING_DOCTYPE, "openai_api_key", raise_exception=False) or ""
+
+
+def ai_enabled(setting=None) -> bool:
+	return bool((setting or _setting()).get("openai_api_key"))
+
+
+def ai_model(setting=None) -> str:
+	return cstr((setting or _setting()).get("image_ai_model")).strip() or "gpt-5.6-luna"
+
+
+def ai_min_confidence(setting=None) -> float:
+	value = flt((setting or _setting()).get("image_ai_min_confidence")) or 85
+	return min(max(value, 50), 100) / 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -256,8 +286,17 @@ def _source_ok(source) -> None:
 
 
 def fetch(url):
-	"""(HTTP status, content type, bytes): the photo is read into memory only."""
-	with requests.get(url, stream=True, timeout=(5, 25), headers={"User-Agent": USER_AGENT}) as response:
+	"""(HTTP status, content type, bytes): the photo is read into memory only.
+	Brand servers make a big size the first time it is asked for (Puma can take
+	over 25 seconds), so a slow answer is waited for and tried once more."""
+	try:
+		return _fetch(url)
+	except requests.Timeout:
+		return _fetch(url)
+
+
+def _fetch(url):
+	with requests.get(url, stream=True, timeout=(5, 60), headers={"User-Agent": USER_AGENT}) as response:
 		ctype = cstr(response.headers.get("content-type")).lower()
 		if response.status_code != 200:
 			return response.status_code, ctype, b""
@@ -416,27 +455,6 @@ def find_for_product(product, setting=None) -> str:
 	return note
 
 
-def products_missing_photos(limit=500) -> list:
-	"""Products in Shopify without a photo, whose brand has an image source,
-	not looked up in the last week, and without photos in progress."""
-	brands = [s.brand for s in _sources().values()]
-	if not brands:
-		return []
-	return frappe.db.sql_list(
-		f"""select i.name
-		from `tabEcommerce Item` e
-		join tabItem i on i.name = e.erpnext_item_code
-		left join `tabShopify Catalogue Product` sp on sp.name = e.integration_item_code
-		where e.integration = %(integration)s and ifnull(e.variant_of, '') = '' and i.disabled = 0
-			and ifnull(sp.image, '') = '' and i.brand in %(brands)s
-			and not exists (select 1 from `{'tab' + IMAGE}` pi where pi.product = i.name and pi.status in %(active)s)
-			and not exists (select 1 from `{'tab' + EVENT}` ev where ev.product = i.name and ev.event = 'not_found'
-				and ev.at > now() - interval {NOT_FOUND_RECHECK_DAYS} day)
-		order by i.name limit {cint(limit)}""",
-		{"integration": MODULE_NAME, "brands": tuple(brands), "active": ACTIVE},
-	)
-
-
 # ---------------------------------------------------------------------------
 # Review
 # ---------------------------------------------------------------------------
@@ -477,6 +495,274 @@ def retry(names) -> int:
 		log_event("retry_requested", product=rec.product, image=rec.name)
 		done += 1
 	return done
+
+
+# ---------------------------------------------------------------------------
+# AI check (OpenAI): does each photo show this product, in this colour?
+# ---------------------------------------------------------------------------
+
+# USD per 1M tokens: input, output. Unknown models are priced as the dearest
+# listed, so the budget errs on the safe side.
+AI_PRICES = {
+	"gpt-5.6-luna": (0.20, 1.20),
+	"gpt-5.6-terra": (2.00, 12.00),
+	"gpt-5.6-sol": (4.00, 20.00),
+	"gpt-5.4-mini": (0.75, 4.50),
+	"gpt-5.4-nano": (0.20, 1.25),
+	"gpt-5-mini": (0.25, 2.00),
+	"gpt-5-nano": (0.05, 0.40),
+}
+AI_SURE_REJECT = 0.8
+
+AI_INSTRUCTIONS = """You check product photos for an online shop before they are published.
+The photos were taken from the brand's official image server by the product's style and colour code,
+so they are usually right; your job is to catch the ones that are not:
+- a stand-in picture ("picture coming soon", a logo, a blank or test image, an unrelated scene);
+- another product (different type, e.g. a shoe for a T-shirt; different gender or age group, e.g. adult for kids);
+- another colour than the product's colour;
+- a photo too poor to sell with (cut off, mostly empty, heavy watermark).
+Model shots, back views, side views and close-ups of the same product are fine.
+Colour names in the ERP can be noisy or list several colours; judge against the main colour in the product name or
+code when it is clear, and answer "unsure" for colour when you can't tell.
+Answer for every photo, in order. confidence is how sure you are of your whole verdict for that photo (0 to 1).
+reason: one short sentence a shop assistant understands, in English."""
+
+AI_SCHEMA = {
+	"type": "object",
+	"additionalProperties": False,
+	"required": ["photos"],
+	"properties": {
+		"photos": {
+			"type": "array",
+			"items": {
+				"type": "object",
+				"additionalProperties": False,
+				"required": ["photo", "shows_a_product", "same_product", "colour_matches", "good_quality", "confidence", "reason"],
+				"properties": {
+					"photo": {"type": "integer"},
+					"shows_a_product": {"type": "boolean"},
+					"same_product": {"type": "string", "enum": ["yes", "no", "unsure"]},
+					"colour_matches": {"type": "string", "enum": ["yes", "no", "unsure"]},
+					"good_quality": {"type": "boolean"},
+					"confidence": {"type": "number"},
+					"reason": {"type": "string"},
+				},
+			},
+		}
+	},
+}
+
+
+def ai_cost(model, input_tokens, output_tokens) -> float:
+	price_in, price_out = AI_PRICES.get(model) or next(
+		(v for k, v in AI_PRICES.items() if cstr(model).startswith(k)), max(AI_PRICES.values())
+	)
+	return (cint(input_tokens) * price_in + cint(output_tokens) * price_out) / 1e6
+
+
+def ai_spent_this_month() -> float:
+	return flt(
+		frappe.db.sql(
+			f"select sum(cost) from `tab{EVENT}` where event = 'ai_checked' and at >= %s",
+			get_first_day(nowdate()),
+		)[0][0]
+	)
+
+
+def _ai_budget_left(setting) -> float:
+	budget = flt(setting.get("image_ai_monthly_budget"))
+	return float("inf") if budget <= 0 else budget - ai_spent_this_month()
+
+
+def product_context(product) -> str:
+	"""What the AI is told about the product."""
+	fields = ["name", "item_name", "brand", "item_group", "description"]
+	if frappe.db.has_column("Item", "gender"):
+		fields.append("gender")
+	item = frappe.db.get_value("Item", product, fields, as_dict=1)
+	colours = frappe.db.sql_list(
+		"""select distinct va.attribute_value from `tabItem Variant Attribute` va
+		join tabItem v on v.name = va.parent
+		where v.variant_of = %s and v.disabled = 0 and va.attribute in ('Color', 'Colour', 'Cor')
+		limit 8""",
+		product,
+	)
+	lines = [
+		f"Product: {item.item_name}",
+		f"Brand: {item.brand}",
+		f"Category: {item.item_group}",
+		f"Item code: {item.name}",
+	]
+	if item.get("gender"):
+		lines.append(f"For: {item.gender}")
+	if colours:
+		lines.append("Colour(s) in the ERP: " + ", ".join(colours))
+	description = strip_html(cstr(item.description)).strip()
+	if description and description.lower() != cstr(item.item_name).strip().lower():
+		lines.append(f"Description: {description[:300]}")
+	return "\n".join(lines)
+
+
+def _openai(setting, content):
+	from openai import APIConnectionError, APIStatusError, OpenAI
+
+	key = ai_key(setting)
+	if not key:
+		raise AIStop(_("No OpenAI key in Shopify Setting"))
+	client = OpenAI(api_key=key, timeout=90, max_retries=2)
+	model = ai_model(setting)
+	try:
+		return model, client.responses.create(
+			model=model,
+			instructions=AI_INSTRUCTIONS,
+			input=[{"role": "user", "content": content}],
+			text={"format": {"type": "json_schema", "name": "photo_check", "schema": AI_SCHEMA, "strict": True}},
+			reasoning={"effort": "low"},
+		)
+	except APIStatusError as e:
+		if e.status_code in (401, 403):
+			raise AIStop(_("OpenAI refused the key ({0})").format(e.status_code))
+		if e.status_code == 429:
+			raise AIStop(_("OpenAI quota or rate limit reached: {0}").format(cstr(e.message)[:150]))
+		if e.status_code == 404:
+			raise AIStop(_("OpenAI doesn't know the model {0}").format(model))
+		raise ImageFailed(_("OpenAI answered {0}: {1}").format(e.status_code, cstr(e.message)[:200]))
+	except APIConnectionError as e:
+		raise AIStop(_("OpenAI didn't answer: {0}").format(cstr(e)[:150]))
+
+
+def ai_check_product(product, names=None, setting=None, approve_sure=None) -> str:
+	"""Ask the AI about the product's photos waiting for review (one request per
+	product, all its photos together), record the verdicts and act on them:
+	- sure match: approved when auto-approve is on (or `approve_sure`);
+	- clear mismatch: rejected when auto-approve is on (or `approve_sure`);
+	- anything else stays To review, with the AI's opinion shown to the person."""
+	import base64
+
+	setting = setting or frappe.get_doc(SETTING_DOCTYPE)
+	if not ai_enabled(setting):
+		raise AIStop(_("No OpenAI key in Shopify Setting"))
+	if _ai_budget_left(setting) <= 0:
+		raise AIStop(_("This month's AI budget ({0} USD) is used up").format(flt(setting.get("image_ai_monthly_budget"))))
+	if approve_sure is None:
+		approve_sure = bool(cint(setting.get("image_auto_approve")))
+
+	filters = {"product": product, "status": "Checked"}
+	if names:
+		filters["name"] = ["in", names]
+	else:
+		filters["ai_model"] = ["is", "not set"]
+	recs = [frappe.get_doc(IMAGE, n) for n in frappe.get_all(IMAGE, filters=filters, pluck="name", order_by="view_index")]
+	if not recs:
+		raise NothingToDo(_("No photo waiting for the AI check"))
+
+	content = [{"type": "input_text", "text": product_context(product) + f"\n\nThere are {len(recs)} photos."}]
+	sent = []
+	for rec in recs:
+		try:
+			status, ctype, data = fetch(rec.thumb_url)
+		except requests.RequestException:
+			continue
+		if status != 200 or not ctype.startswith("image/"):
+			continue
+		sent.append(rec)
+		content.append({"type": "input_text", "text": f"Photo {len(sent)} ({rec.view}):"})
+		content.append(
+			{"type": "input_image", "detail": "low", "image_url": f"data:{ctype.split(';')[0]};base64," + base64.b64encode(data).decode()}
+		)
+	if not sent:
+		raise NothingToDo(_("The photos couldn't be read from the brand's server"))
+
+	model, response = _openai(setting, content)
+	usage = response.usage
+	cost = ai_cost(model, usage.input_tokens, usage.output_tokens)
+	try:
+		verdicts = {cint(v["photo"]): v for v in json.loads(response.output_text)["photos"]}
+	except Exception:
+		log_event("ai_checked", product=product, cost=cost, details={"model": model, "error": "unreadable answer"})
+		raise ImageFailed(_("The AI's answer couldn't be read"))
+
+	threshold = ai_min_confidence(setting)
+	approved, rejected = 0, 0
+	results = {"match": 0, "unsure": 0, "mismatch": 0}
+	for index, rec in enumerate(sent, 1):
+		v = verdicts.get(index)
+		if not v:
+			continue
+		confidence = min(max(flt(v.get("confidence")), 0), 1)
+		sure_match = (
+			v["shows_a_product"] and v["same_product"] == "yes" and v["colour_matches"] != "no"
+			and v["good_quality"] and confidence >= threshold
+		)
+		sure_wrong = confidence >= AI_SURE_REJECT and (
+			not v["shows_a_product"] or v["same_product"] == "no" or v["colour_matches"] == "no"
+		)
+		v["result"] = "match" if sure_match else "mismatch" if sure_wrong else "unsure"
+		results[v["result"]] += 1
+		_set(rec, ai_model=model, ai_confidence=confidence * 100, ai_cost=cost / len(sent),
+			ai_verdict=json.dumps(v, ensure_ascii=False))
+		if approve_sure and sure_match:
+			_set(rec, status="Approved", decided_by="AI check", decided_at=now(), next_try_at=None)
+			log_event("approved", product=product, image=rec.name, actor_type="Rule",
+				details={"by": "AI check", "confidence": round(confidence, 2), "reason": v["reason"]})
+			approved += 1
+		elif approve_sure and sure_wrong:
+			reason = _("AI: {0}").format(v["reason"])
+			_set(rec, status="Rejected", decided_by="AI check", decided_at=now(), reject_reason=reason[:140])
+			log_event("rejected", product=product, image=rec.name, actor_type="Rule",
+				details={"by": "AI check", "confidence": round(confidence, 2), "reason": reason})
+			rejected += 1
+	log_event("ai_checked", product=product, cost=cost, details={
+		"model": model, "photos": len(sent), "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
+		"verdicts": {r.view: (verdicts.get(i) or {}).get("result") for i, r in enumerate(sent, 1)},
+	})
+	parts = [_("AI: {0} match, {1} not sure, {2} wrong").format(results["match"], results["unsure"], results["mismatch"])]
+	if approved:
+		parts.append(_("{0} approved").format(approved))
+	if rejected:
+		parts.append(_("{0} rejected").format(rejected))
+	left = len(sent) - approved - rejected
+	if left:
+		parts.append(_("{0} for a person to review").format(left))
+	return " · ".join(parts)
+
+
+def get_photos(product, setting=None, publish_now=False) -> str:
+	"""Manual or automatic run for one product: look up its photos, let the AI
+	check them, and (publish_now) approve sure matches and send them to Shopify."""
+	setting = setting or frappe.get_doc(SETTING_DOCTYPE)
+	template = frappe.db.get_value("Item", product, "variant_of") or product
+	notes = []
+	try:
+		notes.append(find_for_product(template, setting))
+	except NothingToDo as e:
+		pending_ai = frappe.db.exists(IMAGE, {"product": template, "status": "Checked", "ai_model": ["is", "not set"]})
+		approved = frappe.db.exists(IMAGE, {"product": template, "status": "Approved"})
+		if not pending_ai and not (publish_now and approved):
+			raise
+	if ai_enabled(setting):
+		try:
+			notes.append(ai_check_product(template, setting=setting, approve_sure=True if publish_now else None))
+		except NothingToDo:
+			pass
+		except AIStop:
+			if not publish_now:
+				raise
+			notes.append(_("AI check unavailable: photos wait for review"))
+	if publish_now:
+		if trial_mode(setting):
+			notes.append(_("trial mode: not published"))
+		else:
+			sent = 0
+			for name in frappe.get_all(IMAGE, filters={"product": template, "status": "Approved"}, pluck="name", order_by="view_index"):
+				try:
+					publish(name, wait=False)
+					sent += 1
+				except NothingToDo:
+					pass
+			if sent:
+				notes.append(_("{0} sent to Shopify").format(sent))
+	return " · ".join(n for n in notes if n)
 
 
 # ---------------------------------------------------------------------------
@@ -757,20 +1043,35 @@ def run_nightly() -> None:
 
 
 def find_cycle() -> None:
-	"""Look up photos for products in Shopify that have none."""
+	"""Automatic run: products chosen by the switches in Shopify Setting are
+	looked up and checked by the AI. Sure matches are approved only when
+	auto-approve is on; the 15-minute run publishes them (not in trial mode)."""
 	from ecommerce_integrations.shopify.activity import Tracker
+	from ecommerce_integrations.shopify.catalogue import photo_candidates
 
 	setting = frappe.get_doc(SETTING_DOCTYPE)
 	if not is_enabled(setting):
 		return
 	frappe.set_user("Administrator")
-	products = products_missing_photos()
+	products = photo_candidates(
+		{
+			"in_stock": setting.get("image_auto_in_stock"),
+			"in_shopify": setting.get("image_auto_in_shopify"),
+			"without_photo": setting.get("image_auto_without_photo"),
+			"include_disabled": not cint(setting.get("image_auto_enabled")),
+		},
+		limit=cint(setting.get("image_auto_limit")) or 200,
+	)
 	with Tracker("images_find", _("Looking for photos"), total=len(products), queue="shopify") as tracker:
 		for done, product in enumerate(products, 1):
 			try:
-				find_for_product(product, setting)
-			except (NothingToDo, SourceUnavailable):
+				get_photos(product, setting)
+			except (NothingToDo, SourceUnavailable, ImageFailed):
 				pass
+			except AIStop as e:
+				log_event("ai_stopped", details={"reason": cstr(e)})
+				frappe.db.commit()
+				break
 			frappe.db.commit()
 			tracker.step(done)
 			time.sleep(0.2)  # be polite to the brands' servers

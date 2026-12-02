@@ -62,6 +62,39 @@ BUCKETS = {
 	" and p.img_active = 0",
 }
 
+# "Get photos": products whose brand has an image source, narrowed by the
+# section's own switches (filters ph_stock, ph_shopify, ph_nophoto, ph_disabled)
+PHOTO_SWITCHES = ("ph_stock", "ph_shopify", "ph_nophoto", "ph_disabled")
+
+
+def photo_condition(options: dict) -> str:
+	"""SQL condition on the rollup `p` for photo candidates. `options`: in_stock,
+	in_shopify, without_photo, include_disabled (truthy values)."""
+	conds = ["p.brand in %(photo_brands)s"]
+	if not cint(options.get("include_disabled")):
+		conds.append("p.disabled = 0")
+	if cint(options.get("in_stock")):
+		conds.append("p.stock > 0")
+	if cint(options.get("in_shopify")):
+		conds.append("p.product_id is not null")
+	if cint(options.get("without_photo")):
+		conds.append("ifnull(p.shopify_image, '') = '' and p.img_active = 0")
+	return "(" + " and ".join(conds) + ")"
+
+
+def _photo_options(filters: dict) -> dict:
+	return {
+		"in_stock": filters.get("ph_stock"),
+		"in_shopify": filters.get("ph_shopify"),
+		"without_photo": filters.get("ph_nophoto"),
+		"include_disabled": filters.get("ph_disabled"),
+	}
+
+
+def _bucket_conds(filters: dict) -> dict:
+	return dict(BUCKETS, img_get=photo_condition(_photo_options(filters)))
+
+
 # Photo sections: rows are photos (Shopify Product Image), not products
 IMAGE_BUCKETS = {
 	"img_review": "Checked",
@@ -282,6 +315,7 @@ def _context(filters: dict):
 		"warehouses": tuple(warehouses) or ("",),
 		"retry_method": RETRY_METHOD,
 		"needs_fix": tuple(needs_data_fix()) or ("",),
+		"photo_brands": tuple(frappe.get_all("Shopify Image Source", filters={"enabled": 1}, pluck="brand")) or ("",),
 	}
 
 	conds = []
@@ -334,7 +368,7 @@ def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_de
 	counts = None
 	if cint(with_counts):
 		counts = frappe.db.sql(
-			f"select {', '.join(f'sum({cond}) as `{key}`' for key, cond in BUCKETS.items())} from {base} where {where}",
+			f"select {', '.join(f'sum({cond}) as `{key}`' for key, cond in _bucket_conds(filters).items())} from {base} where {where}",
 			values,
 			as_dict=1,
 		)[0]
@@ -361,10 +395,11 @@ def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_de
 			as_dict=1,
 		)
 	else:
-		bucket = bucket if bucket in BUCKETS else "all"
+		conds = _bucket_conds(filters)
+		bucket = bucket if bucket in conds else "all"
 		order = _order_by(sort)
 		rows = frappe.db.sql(
-			f"select p.* from {base} where {where} and {BUCKETS[bucket]} order by {order}"
+			f"select p.* from {base} where {where} and {conds[bucket]} order by {order}"
 			f" limit %(start)s, {page_length}",
 			dict(values, start=start),
 			as_dict=1,
@@ -378,6 +413,22 @@ def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_de
 		"start": start,
 		"page_length": page_length,
 	}
+
+
+def photo_candidates(options: dict, limit=200) -> list:
+	"""Products for the automatic photo run, most stock first; skips products
+	looked up without result in the last week."""
+	from ecommerce_integrations.shopify.images import EVENT, NOT_FOUND_RECHECK_DAYS
+
+	base, where, values = _context({})
+	return frappe.db.sql_list(
+		f"""select p.item_code from {base} where {where} and {photo_condition(options)}
+			and p.img_active = 0
+			and not exists (select 1 from `tab{EVENT}` ev where ev.product = p.item_code
+				and ev.event = 'not_found' and ev.at > now() - interval {NOT_FOUND_RECHECK_DAYS} day)
+		order by p.stock desc, p.item_name limit {cint(limit)}""",
+		values,
+	)
 
 
 def _image_where(filters: dict, values: dict) -> str:
@@ -414,7 +465,7 @@ def _image_rows(bucket, filters, start, page_length) -> list:
 		f"""select pi.name, pi.product, pi.item_name, pi.status, pi.view, pi.view_index, pi.source,
 			pi.width, pi.height, pi.thumb_url, pi.source_url, pi.check_result, pi.reject_reason,
 			pi.decided_by, pi.decided_at, pi.last_error, pi.attempts, pi.next_try_at, pi.live_at,
-			pi.shopify_product_id, pi.ai_verdict, it.brand
+			pi.shopify_product_id, pi.ai_verdict, pi.ai_confidence, pi.ai_model, it.brand
 		from `tab{IMAGE}` pi join tabItem it on it.name = pi.product
 		where pi.status = %(status)s and {where}
 		order by {order} limit %(start)s, {cint(page_length)}""",
@@ -491,6 +542,12 @@ def _images_state(setting) -> dict:
 	return {
 		"enabled": images.is_enabled(setting),
 		"trial": images.trial_mode(setting),
+		"ai": images.ai_enabled(setting),
+		"ai_model": images.ai_model(setting),
+		"ai_spent": round(images.ai_spent_this_month(), 4),
+		"ai_budget": flt(setting.get("image_ai_monthly_budget")),
+		"auto_approve": bool(cint(setting.get("image_auto_approve"))),
+		"nightly": bool(cint(setting.get("image_find_nightly"))),
 		"per_product": images.photos_per_product(setting),
 		"sources": frappe.get_all("Shopify Image Source", filters={"enabled": 1}, pluck="brand"),
 	}
@@ -766,6 +823,8 @@ JOB_LABELS = {
 	"import": "Importing from Shopify",
 	"prices": "Updating prices",
 	"find_images": "Looking for photos",
+	"get_publish": "Getting and publishing photos",
+	"ai_check": "AI photo check",
 	"publish_images": "Publishing photos",
 }
 
@@ -826,7 +885,8 @@ def _resolve_targets(item_codes, bucket, filters, key="item_code"):
 			values,
 		)
 	base, where, values = _context(filters)
-	cond = BUCKETS.get(bucket, BUCKETS["all"])
+	conds = _bucket_conds(filters)
+	cond = conds.get(bucket, conds["all"])
 	column = "p.product_id" if key == "product_id" else "p.item_code"
 	return [
 		cstr(v)
@@ -971,10 +1031,40 @@ def _resolve_images(names, bucket, filters) -> list:
 
 @frappe.whitelist()
 def find_images(item_codes=None, bucket=None, filters=None):
-	"""Look photos up on the brands' image servers (background job)."""
+	"""Look photos up on the brands' image servers and let the AI check them
+	(background job). Nothing is published."""
 	_check_access()
 	_require_images()
 	return _start_job("find_images", _resolve_targets(item_codes, bucket, filters))
+
+
+@frappe.whitelist()
+def get_and_publish_images(item_codes=None, bucket=None, filters=None):
+	"""Find, AI-check, approve sure matches and send them to Shopify (background
+	job). Photos the AI isn't sure about wait for a person."""
+	from ecommerce_integrations.shopify import images
+
+	_check_access()
+	_require_images()
+	if images.trial_mode():
+		frappe.throw(_("Trial mode is on in Shopify Setting: use Find photos, or turn trial mode off to publish."))
+	return _start_job("get_publish", _resolve_targets(item_codes, bucket, filters))
+
+
+@frappe.whitelist()
+def ai_check_images(names=None, bucket=None, filters=None):
+	"""Ask the AI again about photos waiting for review (background job, one
+	request per product)."""
+	from ecommerce_integrations.shopify import images
+
+	_check_access()
+	_require_images()
+	if not images.ai_enabled():
+		frappe.throw(_("Add the OpenAI key in Shopify Setting first."))
+	photos = _resolve_images(names, bucket or "img_review", filters)
+	products = _unique(frappe.get_all(IMAGE, filters={"name": ["in", photos or [""]], "status": "Checked"}, pluck="product"))
+	frappe.cache().set_value("shopify_catalogue:ai_photos", photos, expires_in_sec=6 * 3600)
+	return _start_job("ai_check", products)
 
 
 @frappe.whitelist()
@@ -990,12 +1080,20 @@ def publish_images(names=None, bucket=None, filters=None):
 
 
 @frappe.whitelist()
-def approve_images(names=None, bucket=None, filters=None):
+def approve_images(names=None, bucket=None, filters=None, ai_matches=0):
+	"""Approve photos; with ai_matches, only those the AI rated a sure match."""
 	from ecommerce_integrations.shopify import images
 
 	_check_access(VIEW_ROLES)
 	_require_images()
-	return {"done": images.approve(_resolve_images(names, bucket, filters))}
+	targets = _resolve_images(names, bucket, filters)
+	if cint(ai_matches) and targets:
+		targets = [
+			r.name
+			for r in frappe.get_all(IMAGE, filters={"name": ["in", targets]}, fields=["name", "ai_verdict"])
+			if '"result": "match"' in cstr(r.ai_verdict)
+		]
+	return {"done": images.approve(targets)}
 
 
 @frappe.whitelist()
@@ -1037,6 +1135,8 @@ def run_job(kind: str, targets: list):
 		"import": _import_product,
 		"prices": _update_product_prices,
 		"find_images": _find_images,
+		"get_publish": _get_and_publish,
+		"ai_check": _ai_check,
 		"publish_images": _publish_image,
 	}[kind]
 	cache = frappe.cache()
@@ -1077,7 +1177,9 @@ def run_job(kind: str, targets: list):
 				job = cache.get_value(JOB_KEY) or job
 				_record(job, target, outcome, note)
 				job["status"] = "stopped"
-				job["stopped_reason"] = _("Shopify is not answering ({0}). Try again later.").format(note)
+				from ecommerce_integrations.shopify.images import AIStopped
+
+				job["stopped_reason"] = note if isinstance(e, AIStopped) else _("Shopify is not answering ({0}). Try again later.").format(note)
 				break
 		frappe.db.commit()
 
@@ -1092,7 +1194,7 @@ def run_job(kind: str, targets: list):
 		job["status"] = "finished"
 
 	frappe.flags.in_shopify_item_upload = False
-	if kind == "publish_images" and job.get("ok"):
+	if kind in ("publish_images", "get_publish") and job.get("ok"):
 		_follow_published_photos()
 	frappe.flags.shopify_image_actor = None
 	activity.finish("catalogue_job")
@@ -1106,9 +1208,32 @@ def _find_images(item_code: str) -> str:
 	from ecommerce_integrations.shopify import images
 
 	try:
-		return images.find_for_product(item_code)
+		return images.get_photos(item_code)
 	except (images.NothingToDo, images.SourceUnavailable) as e:
 		raise SkipProduct(cstr(e))
+	except images.AIStop as e:
+		raise images.AIStopped(_("AI check stopped: {0}").format(e))
+
+
+def _get_and_publish(item_code: str) -> str:
+	from ecommerce_integrations.shopify import images
+
+	try:
+		return images.get_photos(item_code, publish_now=True)
+	except (images.NothingToDo, images.SourceUnavailable) as e:
+		raise SkipProduct(cstr(e))
+
+
+def _ai_check(product: str) -> str:
+	from ecommerce_integrations.shopify import images
+
+	photos = frappe.cache().get_value("shopify_catalogue:ai_photos") or None
+	try:
+		return images.ai_check_product(product, names=photos)
+	except images.NothingToDo as e:
+		raise SkipProduct(cstr(e))
+	except images.AIStop as e:
+		raise images.AIStopped(_("AI check stopped: {0}").format(e))
 
 
 def _publish_image(name: str) -> str:
@@ -1357,7 +1482,8 @@ def export_catalogue(bucket="all", filters=None):
 		writer.writerows(rows)
 	else:
 		base, where, values = _context(filters)
-		cond = BUCKETS.get(bucket, BUCKETS["all"])
+		conds = _bucket_conds(filters)
+		cond = conds.get(bucket, conds["all"])
 		rows = frappe.db.sql(
 			f"""select p.item_code, p.item_name, p.brand, p.item_group, p.gender, p.disabled, p.stock,
 				p.variants, p.linked_variants, p.unpriced, p.min_rate, p.max_rate,

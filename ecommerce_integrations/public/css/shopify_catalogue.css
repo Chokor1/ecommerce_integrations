@@ -582,3 +582,7 @@ body.scat-page .scat { --navbar-height: 0px; }
 /* photo reviewers only approve or reject */
 .scat.is-reviewer .scat-drawer-act,
 .scat.is-reviewer .scat-refresh { display: none; }
+.scat-notice.is-info { background: var(--sc-accent-soft); color: var(--sc-accent-strong); }
+[data-theme="dark"] .scat-notice.is-info { color: var(--sc-accent); }
+.scat-ai { display: block; margin: 4px 0 1px; }
+.scat-ai .scat-pill { font-size: 11.5px; padding: 1px 8px; }
