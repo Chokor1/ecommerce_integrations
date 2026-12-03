@@ -25,17 +25,26 @@ frappe.provide("shopify");
 		},
 	};
 
-	// Sidebar sections. `action` is the bulk action offered for the section.
-	const GROUPS = [
+	// Sidebar: a few sections. Each has quick views (chips with counts) and filters
+	// that combine with any view. A view's `always` chip stays even when empty.
+	const SECTIONS = [
 		{
-			key: "attention",
-			label: __("Needs attention"),
-			icon: "solid-warning",
-			items: [
+			key: "products",
+			label: __("Products"),
+			icon: "list",
+			views: [
+				{
+					key: "all",
+					label: __("All products"),
+					always: true,
+					tone: "muted",
+					actions: ["send", "publish", "prices", "find_images"],
+					desc: __("Every template and simple item in ISOFT ERP, with its Shopify side."),
+					empty: __("No products here."),
+				},
 				{
 					key: "not_in_shopify",
 					label: __("In stock, not in Shopify"),
-					icon: "upload",
 					tone: "warn",
 					actions: ["send", "prices"],
 					desc: __("Products with stock in the Shopify stores that are not in Shopify yet."),
@@ -43,8 +52,7 @@ frappe.provide("shopify");
 				},
 				{
 					key: "partial",
-					label: __("Partly in Shopify"),
-					icon: "branch",
+					label: __("Missing variants"),
 					tone: "warn",
 					actions: ["send", "prices"],
 					desc: __("In Shopify, but some variants are not. Send adds every missing variant that has a Shopify price, with or without stock."),
@@ -52,78 +60,55 @@ frappe.provide("shopify");
 				},
 				{
 					key: "missing_price",
-					label: __("Missing Shopify price"),
-					icon: "money-coins-1",
+					label: __("No Shopify price"),
 					tone: "bad",
 					actions: ["prices"],
 					desc: __("Variants without a Shopify price are never sent, so they can't go live at 0. Add the price to the price list, or use Update prices if it is already there."),
 					empty: __("Every product in stock or in Shopify has a Shopify price."),
 				},
 				{
-					key: "pending",
-					label: __("Waiting to sync"),
-					icon: "refresh",
-					tone: "bad",
-					actions: [],
-					desc: __("Saves that could not reach Shopify. They are retried every 30 minutes."),
-					empty: __("Nothing is waiting: every change has reached Shopify."),
-				},
-				{
-					key: "needs_fix",
-					label: __("Needs data fix"),
-					icon: "edit",
-					tone: "bad",
-					actions: [],
-					desc: __("Variants missing a Color, Size or other attribute value, or two variants with the same values. They can't go to Shopify until the item is fixed in ISOFT ERP; open the product to see which."),
-					empty: __("Every variant has all its attribute values, and no two are the same."),
-				},
-				{
-					key: "disabled_live",
-					label: __("Disabled here, live in Shopify"),
-					icon: "restriction",
-					tone: "bad",
-					actions: [],
-					desc: __("Disabled in ERPNext but still Active in Shopify. Saving the item again sets it to Draft."),
-					empty: __("No disabled product is still live in Shopify."),
-				},
-			],
-		},
-		{
-			key: "shopify",
-			label: __("In Shopify"),
-			icon: "website",
-			items: [
-				{
-					key: "in_shopify",
-					label: __("All in Shopify"),
-					icon: "website",
-					tone: "brand",
-					actions: ["send", "publish", "prices"],
-					desc: __("Every product linked to a Shopify product. Send adds variants that are still missing; Publish makes products visible."),
-					empty: __("No product is linked to Shopify yet."),
-				},
-				{
-					key: "not_published",
-					label: __("Not published"),
-					icon: "view",
-					tone: "warn",
-					actions: ["publish", "send", "prices"],
-					desc: __("In Shopify as Draft or Archived, or Active but not on the online store."),
-					empty: __("Every product in Shopify is active and published."),
-				},
-				{
 					key: "price_diff",
-					label: __("Price differences"),
-					icon: "money-coins-1",
+					label: __("Price differs"),
 					tone: "warn",
 					actions: ["prices"],
 					desc: __("Shopify shows another price than ISOFT ERP. Update prices sends the ERP price (price list + tax); this also runs every night."),
 					empty: __("Every price in Shopify matches ISOFT ERP."),
 				},
 				{
+					key: "needs_fix",
+					label: __("Data to fix"),
+					tone: "bad",
+					actions: [],
+					desc: __("Variants missing a Color, Size or other attribute value, or two variants with the same values. They can't go to Shopify until the item is fixed in ISOFT ERP; open the product to see which."),
+					empty: __("Every variant has all its attribute values, and no two are the same."),
+				},
+				{
+					key: "pending",
+					label: __("Waiting to sync"),
+					tone: "bad",
+					actions: [],
+					desc: __("Saves that could not reach Shopify. They are retried every 30 minutes."),
+					empty: __("Nothing is waiting: every change has reached Shopify."),
+				},
+				{
+					key: "disabled_live",
+					label: __("Disabled, still live"),
+					tone: "bad",
+					actions: [],
+					desc: __("Disabled in ISOFT ERP but still Active in Shopify. Saving the item again sets it to Draft."),
+					empty: __("No disabled product is still live in Shopify."),
+				},
+				{
+					key: "not_published",
+					label: __("Not published"),
+					tone: "muted",
+					actions: ["publish", "send", "prices"],
+					desc: __("In Shopify as Draft or Archived, or Active but not on the online store."),
+					empty: __("Every product in Shopify is active and published."),
+				},
+				{
 					key: "no_stock",
-					label: __("Active, no stock here"),
-					icon: "stock",
+					label: __("Live, no stock"),
 					tone: "muted",
 					actions: ["send", "prices"],
 					desc: __("Active in Shopify with no stock in the Shopify stores."),
@@ -132,33 +117,23 @@ frappe.provide("shopify");
 			],
 		},
 		{
-			key: "images",
-			label: __("Product photos"),
+			key: "photos",
+			label: __("Photos"),
 			icon: "image",
-			items: [
+			views: [
 				{
 					key: "img_get",
-					label: __("Get photos"),
-					icon: "search",
-					tone: "brand",
+					label: __("Find photos"),
+					always: true,
+					tone: "muted",
 					actions: ["find_images", "get_publish"],
-					switches: true,
-					desc: __("Products of brands with an image server. Narrow them with the switches, select, then Find photos (look up + AI check, nothing published) or Find, check & publish."),
-					empty: __("No product matches these switches."),
-				},
-				{
-					key: "img_missing",
-					label: __("No photo in Shopify"),
-					icon: "image",
-					tone: "warn",
-					actions: ["find_images", "get_publish"],
-					desc: __("In Shopify without a photo. Find photos looks the item code up on the brand's image server and checks what it finds; nothing is saved here or sent to Shopify yet."),
-					empty: __("Every product in Shopify has a photo, or one is on its way."),
+					desc: __("Products of brands with an image server. Filter, select, then Find photos (look up and AI check, nothing published) or Find, check & publish."),
+					empty: __("No product of a brand with an image server."),
 				},
 				{
 					key: "img_review",
 					label: __("To review"),
-					icon: "review",
+					always: true,
 					tone: "warn",
 					photos: true,
 					actions: ["approve", "approve_ai", "reject", "ai_check"],
@@ -168,8 +143,8 @@ frappe.provide("shopify");
 				{
 					key: "img_ready",
 					label: __("Approved"),
-					icon: "tick",
-					tone: "brand",
+					always: true,
+					tone: "muted",
 					photos: true,
 					actions: ["publish_images", "reject"],
 					desc: __("Approved photos. They are sent to Shopify every 15 minutes (or now with Publish photos), unless trial mode is on."),
@@ -178,7 +153,6 @@ frappe.provide("shopify");
 				{
 					key: "img_publishing",
 					label: __("Shopify processing"),
-					icon: "refresh",
 					tone: "muted",
 					photos: true,
 					actions: [],
@@ -188,8 +162,8 @@ frappe.provide("shopify");
 				{
 					key: "img_live",
 					label: __("Live"),
-					icon: "website",
-					tone: "brand",
+					always: true,
+					tone: "muted",
 					photos: true,
 					actions: [],
 					desc: __("Photos Shopify has downloaded and shows on the product."),
@@ -198,7 +172,6 @@ frappe.provide("shopify");
 				{
 					key: "img_failed",
 					label: __("Failed"),
-					icon: "solid-warning",
 					tone: "bad",
 					photos: true,
 					actions: ["retry", "reject"],
@@ -208,44 +181,44 @@ frappe.provide("shopify");
 				{
 					key: "img_rejected",
 					label: __("Rejected"),
-					icon: "close",
 					tone: "muted",
 					photos: true,
 					actions: [],
-					desc: __("Rejected by a person or by the technical check, with the reason. A rejected photo is never proposed again for that product."),
+					desc: __("Rejected by a person or by the checks, with the reason. A rejected photo is never proposed again for that product."),
 					empty: __("No photo was rejected."),
 				},
 			],
 		},
 		{
-			key: "catalogue",
-			label: __("Catalogue"),
-			icon: "list",
-			items: [
-				{
-					key: "all",
-					label: __("All products"),
-					icon: "list",
-					tone: "muted",
-					actions: ["send", "prices"],
-					desc: __("Every template and simple item in ERPNext."),
-					empty: __("No products match."),
-				},
+			key: "shopify",
+			label: __("Only in Shopify"),
+			icon: "website",
+			views: [
 				{
 					key: "only_shopify",
 					label: __("Only in Shopify"),
-					icon: "arrow-down-left",
-					tone: "brand",
+					always: true,
+					tone: "muted",
 					actions: ["import"],
-					desc: __("Shopify products that are not linked to any ERPNext item. Import creates the items here."),
-					empty: __("Every Shopify product is linked to an ERPNext item."),
+					desc: __("Shopify products that are not linked to any item in ISOFT ERP. Import creates the items here."),
+					empty: __("Every Shopify product is linked to an item in ISOFT ERP."),
 				},
 			],
 		},
 	];
+	// Filters of product lists: [key, label when not set, [[value, label]...]]
+	const FACETS = {
+		shopify: [__("Any Shopify status"), [["no", __("Not in Shopify")], ["yes", __("In Shopify")], ["published", __("Published")], ["unpublished", __("Not published")], ["partly", __("Missing variants")]]],
+		stock: [__("Any stock"), [["yes", __("In stock")], ["no", __("No stock")]]],
+		price: [__("Any price"), [["has", __("Has a Shopify price")], ["missing", __("Missing a Shopify price")], ["differs", __("Differs in Shopify")]]],
+		photo: [__("Any photo"), [["without", __("Without photo")], ["review", __("Photos to review")], ["has", __("With photos")]]],
+		state: [__("Enabled and disabled"), [["enabled", __("Enabled only")], ["disabled", __("Disabled only")]]],
+	};
 	const PAGE_LENGTHS = [20, 50, 100, 500];
 	const BUCKETS = {};
-	GROUPS.forEach((g) => g.items.forEach((b) => (BUCKETS[b.key] = b)));
+	SECTIONS.forEach((g) => g.views.forEach((b) => (BUCKETS[b.key] = Object.assign(b, { section: g.key }))));
+	// sections of the older sidebar that became filters
+	const MOVED = { in_shopify: { shopify: "yes" }, img_missing: { shopify: "yes", photo: "without" } };
 
 	const ACTIONS = {
 		send: { label: __("Send to Shopify"), icon: "upload", method: "send_to_shopify", key: "item_code" },
@@ -285,12 +258,6 @@ frappe.provide("shopify");
 		ai_checked: __("Checked by AI"),
 		ai_stopped: __("AI check stopped"),
 	};
-	const PHOTO_SWITCHES = [
-		["ph_stock", __("Has stock")],
-		["ph_shopify", __("In Shopify")],
-		["ph_nophoto", __("No photo in Shopify")],
-		["ph_disabled", __("Include disabled")],
-	];
 	// the AI's opinion on a photo, from its stored verdict
 	const ai_of = (r) => {
 		if (!r.ai_verdict) return null;
@@ -326,17 +293,63 @@ frappe.provide("shopify");
 			this.wrapper = $(wrapper);
 			this.page = wrapper.page;
 			this.bucket = store.get("bucket", "not_in_shopify");
+			// filters belong to their section: one set on Products never hides photos
+			this.all_filters = store.get("section_filters", null);
+			if (!this.all_filters) {
+				const { has_price, ...old } = store.get("filters", {}) || {};
+				Object.keys(old).forEach((k) => k.startsWith("ph_") && delete old[k]);
+				this.all_filters = { products: Object.assign(old, has_price ? { price: "has" } : {}) };
+			}
+			this.views = store.get("views", {}) || {};
+			this.more_open = store.get("more_filters", false);
+			if (MOVED[this.bucket]) {
+				this.all_filters.products = Object.assign({}, this.all_filters.products, MOVED[this.bucket]);
+				this.bucket = "all";
+			}
 			if (!BUCKETS[this.bucket]) this.bucket = "not_in_shopify";
-			this.filters = store.get("filters", {}) || {};
 			this.sort = store.get("sort", "stock_desc");
 			if (!/_(asc|desc)$/.test(this.sort)) this.sort = "stock_desc";
 			this.page_length = PAGE_LENGTHS.includes(store.get("page_length")) ? store.get("page_length") : 50;
 			this.rows = [];
 			this.selected = new Set();
 			this.all_matching = false;
-			this.closed_groups = new Set(store.get("closed_groups", []));
 			this.make();
 			this.load_meta().then(() => this.load());
+		}
+
+		get section() {
+			return BUCKETS[this.bucket].section;
+		}
+
+		get filters() {
+			return this.all_filters[this.section] || (this.all_filters[this.section] = {});
+		}
+
+		// the filters that apply to the current view
+		filter_keys() {
+			if (this.bucket === "only_shopify") return ["search"];
+			const keys = ["search", "brand", "item_group", "gender"];
+			return is_photos(this.bucket) ? keys : keys.concat(Object.keys(FACETS), ["store"]);
+		}
+
+		active_filters() {
+			const out = {};
+			this.filter_keys().forEach((k) => {
+				if (this.filters[k]) out[k] = this.filters[k];
+			});
+			return out;
+		}
+
+		save_filters() {
+			store.set("section_filters", this.all_filters);
+		}
+
+		clear_filters() {
+			this.filter_keys().forEach((k) => delete this.filters[k]);
+			this.save_filters();
+			this.clear_selection(true);
+			this.render_tools();
+			this.load();
 		}
 
 		// ------------------------------------------------------------ shell
@@ -398,6 +411,7 @@ frappe.provide("shopify");
 						</div>
 					</header>
 					<div class="scat-notices"></div>
+					<div class="scat-views" role="group" aria-label="${__("Views")}"></div>
 					<div class="scat-tools"></div>
 					<div class="scat-job-slot"></div>
 					<section class="scat-card">
@@ -416,28 +430,26 @@ frappe.provide("shopify");
 		bind() {
 			const me = this;
 			this.$side.on("click", ".scat-link", function () {
+				const key = $(this).attr("data-section");
+				const section = SECTIONS.find((g) => g.key === key);
+				// back to the view last used in that section
+				const last = BUCKETS[me.views[key]] && BUCKETS[me.views[key]].section === key ? me.views[key] : null;
+				me.set_bucket(last || (key === "photos" ? "img_review" : section.views[0].key));
+			});
+			this.$main.on("click", ".scat-view", function () {
 				me.set_bucket($(this).attr("data-bucket"));
 			});
-			this.$side.on("click", ".scat-group-head", function () {
-				const $g = $(this).closest(".scat-group");
-				if (me.$root.hasClass("is-rail")) {
-					const open = !$g.hasClass("is-flyout");
-					me.$side.find(".scat-group").removeClass("is-flyout");
-					if (open) {
-						$g.addClass("is-flyout");
-						const rect = this.getBoundingClientRect();
-						$g.find(".scat-group-kids").css({ top: rect.top, left: me.$side[0].getBoundingClientRect().right + 6 });
-					}
-					return;
-				}
-				$g.toggleClass("is-closed");
-				const key = $g.attr("data-group");
-				$g.hasClass("is-closed") ? me.closed_groups.add(key) : me.closed_groups.delete(key);
-				store.set("closed_groups", [...me.closed_groups]);
+			this.$main.on("click", ".scat-more", () => {
+				this.more_open = !this.more_open;
+				store.set("more_filters", this.more_open);
+				this.render_tools();
+				this.$main.find(".scat-more").trigger("focus");
+			});
+			this.$main.on("click", ".scat-token", function () {
+				me.set_filter($(this).attr("data-filter"), "");
 			});
 			this.$side.on("click", ".scat-rail-toggle", () => {
 				this.$root.toggleClass("is-rail");
-				this.$side.find(".scat-group").removeClass("is-flyout");
 				store.set("rail", this.$root.hasClass("is-rail"));
 			});
 			this.$side.on("click", ".scat-refresh", () => this.refresh_snapshot());
@@ -450,13 +462,7 @@ frappe.provide("shopify");
 				this.$side.find(".scat-fullscreen").html(icon(on ? "collapse" : "expand"))
 					.attr({ title: on ? __("Exit full screen") : __("Full screen"), "aria-label": on ? __("Exit full screen") : __("Full screen") });
 			});
-			$(document).on("click.scat", (e) => {
-				if (!$(e.target).closest(".scat-group").length) this.$side.find(".scat-group").removeClass("is-flyout");
-			});
-
 			this.$main.on("click", ".scat-export", () => this.export_csv());
-			this.$main.on("change", ".scat-has-price", (e) => this.set_filter("has_price", e.target.checked ? 1 : ""));
-			this.$main.on("change", ".scat-ph", (e) => this.set_filter($(e.target).attr("data-filter"), e.target.checked ? 1 : ""));
 			// column sorting: a new column starts in its natural direction, a second click flips it
 			this.$main.on("click", ".scat-sort", (e) => {
 				const col = $(e.currentTarget).attr("data-sort");
@@ -474,12 +480,7 @@ frappe.provide("shopify");
 				const key = $(e.target).attr("data-filter");
 				this.set_filter(key, e.target.value);
 			});
-			this.$main.on("click", ".scat-clear", () => {
-				this.filters = {};
-				store.set("filters", this.filters);
-				this.render_tools();
-				this.load();
-			});
+			this.$main.on("click", ".scat-clear:not(.scat-load-more)", () => this.clear_filters());
 
 			// table
 			this.$main.on("click", ".scat-size", (e) => {
@@ -609,8 +610,9 @@ frappe.provide("shopify");
 					// photo reviewers only see the photo sections
 					this.$root.addClass("is-reviewer");
 					if (!is_photos(this.bucket)) this.bucket = "img_review";
-					this.render_nav();
 				}
+				this.render_nav();
+				this.render_views();
 				this.render_tools();
 				this.render_fresh();
 				this.render_notices();
@@ -623,7 +625,7 @@ frappe.provide("shopify");
 		args(start, with_counts) {
 			return {
 				bucket: this.bucket,
-				filters: this.filters,
+				filters: this.active_filters(),
 				start,
 				sort: this.sort,
 				page_length: this.page_length,
@@ -644,6 +646,7 @@ frappe.provide("shopify");
 					this.rows = message.rows || [];
 					this.total = message.total || 0;
 					this.counts = message.counts || {};
+					this.nav = message.nav || {};
 					this.render_counts();
 					this.render_rows();
 					this.$main.find(".scat-table-wrap").scrollTop(0);
@@ -690,10 +693,12 @@ frappe.provide("shopify");
 			if (!BUCKETS[bucket]) return;
 			this.bucket = bucket;
 			store.set("bucket", bucket);
+			this.views[this.section] = bucket;
+			store.set("views", this.views);
 			this.clear_selection(true);
 			this.close_drawer();
-			this.$side.find(".scat-group").removeClass("is-flyout");
 			this.render_nav_active();
+			this.render_views();
 			this.render_tools();
 			this.render_notices();
 			this.load();
@@ -702,7 +707,7 @@ frappe.provide("shopify");
 		set_filter(key, value) {
 			if (value) this.filters[key] = value;
 			else delete this.filters[key];
-			store.set("filters", this.filters);
+			this.save_filters();
 			this.clear_selection(true);
 			this.render_tools(key === "search");
 			this.load();
@@ -716,45 +721,64 @@ frappe.provide("shopify");
 		// ------------------------------------------------------------ render: sidebar
 		render_nav() {
 			const reviewer = this.meta && !this.meta.can_manage;
-			const groups = reviewer
-				? GROUPS.filter((g) => g.key === "images").map((g) => Object.assign({}, g, { items: g.items.filter((b) => b.photos) }))
-				: GROUPS;
-			const html = groups.map(
-				(g) => `
-				<div class="scat-group ${this.closed_groups.has(g.key) ? "is-closed" : ""}" data-group="${g.key}">
-					<button class="scat-group-head" title="${esc(g.label)}" aria-label="${esc(g.label)}">
-						<span class="scat-group-icon">${icon(g.icon)}</span>
-						<span class="scat-group-label">${esc(g.label)}</span>
-						<span class="scat-caret">${icon("small-down", "xs")}</span>
-					</button>
-					<div class="scat-group-kids">
-						${g.items
-							.map(
-								(b) => `
-							<button class="scat-link tone-${b.tone}" data-bucket="${b.key}" title="${esc(b.label)}">
-								<span class="scat-link-icon">${icon(b.icon)}</span>
-								<span class="scat-link-label">${esc(b.label)}</span>
-								<span class="scat-count is-zero" data-count="${b.key}">–</span>
-							</button>`
-							)
-							.join("")}
-					</div>
-				</div>`
-			).join("");
+			const html = SECTIONS.filter((g) => !reviewer || g.key === "photos")
+				.map(
+					(g) => `
+				<button class="scat-link" data-section="${g.key}" title="${esc(g.label)}" aria-label="${esc(g.label)}">
+					<span class="scat-link-icon">${icon(g.icon)}</span>
+					<span class="scat-link-label">${esc(g.label)}</span>
+					<span class="scat-count is-zero" data-nav="${g.key}"></span>
+				</button>`
+				)
+				.join("");
 			this.$side.find(".scat-nav").html(html);
 			this.render_nav_active();
+			this.render_counts();
 		}
 
 		render_nav_active() {
 			this.$side.find(".scat-link").removeClass("is-active").removeAttr("aria-current");
-			this.$side.find(`.scat-link[data-bucket="${this.bucket}"]`).addClass("is-active").attr("aria-current", "page");
+			this.$side.find(`.scat-link[data-section="${this.section}"]`).addClass("is-active").attr("aria-current", "page");
 		}
 
+		// sidebar badges: what needs action, whatever filters are set
 		render_counts() {
-			Object.keys(BUCKETS).forEach((key) => {
-				const n = this.counts[key] || 0;
-				this.$side.find(`[data-count="${key}"]`).text(num(n)).toggleClass("is-zero", !n);
+			const nav = this.nav || {};
+			const hint = {
+				products: __("{0} products need attention"),
+				photos: __("{0} photos to review or failed"),
+				shopify: __("{0} products only in Shopify"),
+			};
+			SECTIONS.forEach((g) => {
+				const n = nav[g.key] || 0;
+				const $link = this.$side.find(`.scat-link[data-section="${g.key}"]`);
+				$link.toggleClass("has-count", !!n).attr("title", n ? `${g.label}: ${hint[g.key].replace("{0}", num(n))}` : g.label)
+					.attr("aria-label", n ? `${g.label}: ${hint[g.key].replace("{0}", num(n))}` : g.label);
+				$link.find(".scat-count").text(n ? num(n) : "").toggleClass("is-zero", !n).toggleClass("is-warn", g.key !== "shopify");
 			});
+			this.render_views();
+		}
+
+		// quick views of the section; empty ones are left out
+		render_views() {
+			const reviewer = this.meta && !this.meta.can_manage;
+			const counts = this.counts;
+			const views = SECTIONS.find((g) => g.key === this.section).views
+				.filter((b) => !reviewer || b.photos)
+				.filter((b) => b.always || b.key === this.bucket || (counts && counts[b.key]));
+			this.$main.find(".scat-views").prop("hidden", views.length < 2).html(
+				views
+					.map((b) => {
+						const on = b.key === this.bucket;
+						const n = counts ? counts[b.key] || 0 : null;
+						return `<button class="scat-view tone-${b.tone} ${on ? "is-on" : ""}" data-bucket="${b.key}" aria-pressed="${on}">${esc(b.label)}${
+							n == null ? "" : `<span class="scat-count ${n ? "" : "is-zero"}">${num(n)}</span>`}</button>`;
+					})
+					.join("")
+			);
+			const on = this.$main.find(".scat-view.is-on")[0];
+			const box = on && on.parentElement;
+			if (box && box.scrollWidth > box.clientWidth) box.scrollLeft = on.offsetLeft - box.offsetLeft - 16;
 		}
 
 		render_background() {
@@ -787,7 +811,7 @@ frappe.provide("shopify");
 				notes.push(__("The Shopify integration is disabled in Shopify Setting: you can look, but nothing can be sent."));
 			}
 			const img = (this.meta && this.meta.images) || {};
-			if (this.meta && (is_photos(this.bucket) || ["img_missing", "img_get"].includes(this.bucket))) {
+			if (this.meta && this.section === "photos") {
 				if (!img.enabled) notes.push(__("Product photos are off. Turn on \"Product images\" in Shopify Setting to find, review and publish photos."));
 				else if (img.trial) notes.push(__("Trial mode: photos are found and reviewed, but never sent to Shopify. Turn trial mode off in Shopify Setting when the team is happy with the results."));
 				if (img.enabled && !img.ai) notes.push(__("AI check is off: add the OpenAI key in Shopify Setting. Until then a person reviews every photo."));
@@ -797,7 +821,7 @@ frappe.provide("shopify");
 				notes.push(__("Shopify's status and publication are not loaded yet. Use the refresh button at the bottom of the sidebar."));
 			}
 			let info = "";
-			if (this.meta && img.ai && img.enabled && (is_photos(this.bucket) || ["img_missing", "img_get"].includes(this.bucket))) {
+			if (this.meta && img.ai && img.enabled && this.section === "photos") {
 				const usd = (v) => "$" + (Number(v) || 0).toFixed(v && v < 1 ? 4 : 2);
 				info = `<div class="scat-notice is-info">${icon("review")}<span>${esc(__("AI check: {0} · {1} spent this month of {2} · {3}", [
 					img.ai_model, usd(img.ai_spent), img.ai_budget ? usd(img.ai_budget) : __("no limit"),
@@ -823,34 +847,39 @@ frappe.provide("shopify");
 			const only = this.bucket === "only_shopify";
 			const photos = is_photos(this.bucket);
 			const f = this.filters;
-			const select = (key, label, options, value_key, label_key) => {
-				const opts = (options || [])
-					.map((o) => {
-						const value = value_key ? o[value_key] : o;
-						const text = label_key ? o[label_key] : o;
-						return `<option value="${esc(value)}" ${f[key] === value ? "selected" : ""}>${esc(text)}</option>`;
-					})
-					.join("");
-				return `<select class="scat-select ${f[key] ? "is-set" : ""}" data-filter="${key}" aria-label="${esc(label)}">
-					<option value="">${esc(label)}</option>${opts}</select>`;
+			const choices = {
+				brand: [__("Any brand"), this.meta.brands.map((v) => [v, v])],
+				item_group: [__("Any group"), this.meta.item_groups.map((v) => [v, v])],
+				gender: [__("Any gender"), this.meta.genders.map((v) => [v, v])],
+				store: [__("All Shopify stores"), this.meta.stores.map((s) => [s.warehouse, s.name])],
+				...FACETS,
 			};
-			const active = Object.keys(f).length;
+			// finding photos looks at enabled products unless told otherwise
+			if (this.bucket === "img_get") choices.state = [__("Enabled only"), [["disabled", __("Disabled only")]]];
+			const select = (key) => {
+				const [label, options] = choices[key];
+				if (!options.length) return "";
+				return `<select class="scat-select ${f[key] ? "is-set" : ""}" data-filter="${key}" aria-label="${esc(label)}">
+					<option value="">${esc(label)}</option>${options
+						.map(([v, text]) => `<option value="${esc(v)}" ${f[key] === v ? "selected" : ""}>${esc(text)}</option>`)
+						.join("")}</select>`;
+			};
+			const main = only ? [] : photos ? ["brand", "item_group", "gender"] : ["shopify", "stock", "brand"];
+			const more = only || photos ? [] : ["price", "photo", "item_group", "gender", "store", "state"];
+			const set = more.filter((k) => f[k]);
+			const text_of = (k) => (choices[k][1].find(([v]) => v === f[k]) || [])[1] || f[k];
 			const html = `
 				<label class="scat-search">${icon("search")}
 					<input class="scat-input" type="search" value="${esc(f.search || "")}"
 						placeholder="${esc(only ? __("Search title or SKU") : __("Search name or code"))}"
 						aria-label="${__("Search")}">
 				</label>
-				${only || photos ? "" : select("store", __("All Shopify stores"), this.meta.stores, "warehouse", "name")}
-				${only ? "" : select("brand", __("Any brand"), this.meta.brands)}
-				${only ? "" : select("item_group", __("Any group"), this.meta.item_groups)}
-				${only || !this.meta.genders.length ? "" : select("gender", __("Any gender"), this.meta.genders)}
-				${only || photos || BUCKETS[this.bucket].switches ? "" : `<label class="scat-toggle ${f.has_price ? "is-set" : ""}">
-					<input type="checkbox" class="scat-check scat-has-price" ${f.has_price ? "checked" : ""}>
-					${__("Hide products without price")}</label>`}
-				${BUCKETS[this.bucket].switches ? PHOTO_SWITCHES.map(([k, label]) => `<label class="scat-toggle ${f[k] ? "is-set" : ""}">
-					<input type="checkbox" class="scat-check scat-ph" data-filter="${k}" ${f[k] ? "checked" : ""}>${esc(label)}</label>`).join("") : ""}
-				${active ? `<button class="scat-clear">${__("Clear filters")}</button>` : ""}`;
+				${main.map(select).join("")}
+				${more.length ? `<button class="scat-btn scat-more ${this.more_open ? "is-on" : ""}" aria-expanded="${!!this.more_open}">${icon("filter")}${
+					this.more_open ? __("Fewer filters") : __("More filters")}</button>` : ""}
+				${this.more_open ? "" : set.map((k) => `<button class="scat-token" data-filter="${k}" title="${__("Remove this filter")}" aria-label="${esc(__("Remove filter {0}", [text_of(k)]))}">${esc(text_of(k))}${icon("close", "xs")}</button>`).join("")}
+				${Object.keys(this.active_filters()).length ? `<button class="scat-clear">${__("Clear filters")}</button>` : ""}
+				${more.length && this.more_open ? `<div class="scat-more-row">${more.map(select).join("")}</div>` : ""}`;
 			const $tools = this.$main.find(".scat-tools");
 			const caret = keep_search_focus ? $tools.find(".scat-input")[0]?.selectionStart : null;
 			$tools.html(html);
@@ -930,7 +959,7 @@ frappe.provide("shopify");
 			this.render_thead(cols);
 			const $body = this.$main.find("tbody");
 			if (!this.rows.length) {
-				const filtered = Object.keys(this.filters).length;
+				const filtered = Object.keys(this.active_filters()).length;
 				$body.html(`<tr><td colspan="${cols.length + 2}"><div class="scat-empty">
 					<div class="scat-empty-title">${filtered ? __("No products match these filters") : __("Nothing here")}</div>
 					<p>${esc(filtered ? __("Try another brand, group or store, or clear the filters.") : BUCKETS[this.bucket].empty)}</p>
@@ -1025,8 +1054,8 @@ frappe.provide("shopify");
 				<td class="scat-num">${this.price(r)}${unpriced}</td>
 				<td>${this.status_pills(r)}</td>
 				<td class="scat-col-act">
-					${["img_get", "img_missing"].includes(this.bucket) ? `<button class="scat-btn is-sm is-icon scat-row-act" data-action="find_images" title="${__("Find photos")}" aria-label="${__("Find photos")}">${icon("search")}</button>` : ""}
-					${can_send && !["img_get", "img_missing"].includes(this.bucket) ? `<button class="scat-btn is-sm is-icon scat-row-act" data-action="send" title="${esc(r.product_id ? __("Send {0} missing variants to Shopify", [num(r.missing_priced)]) : __("Send to Shopify"))}" aria-label="${__("Send to Shopify")}">${icon("upload")}</button>` : ""}
+					${this.bucket === "img_get" ? `<button class="scat-btn is-sm is-icon scat-row-act" data-action="find_images" title="${__("Find photos")}" aria-label="${__("Find photos")}">${icon("search")}</button>` : ""}
+					${can_send && this.bucket !== "img_get" ? `<button class="scat-btn is-sm is-icon scat-row-act" data-action="send" title="${esc(r.product_id ? __("Send {0} missing variants to Shopify", [num(r.missing_priced)]) : __("Send to Shopify"))}" aria-label="${__("Send to Shopify")}">${icon("upload")}</button>` : ""}
 					${admin ? `<a class="scat-btn is-sm is-icon" href="${admin}" target="_blank" rel="noopener" title="${__("Open in Shopify")}" aria-label="${__("Open in Shopify")}">${icon("arrow-up-right")}</a>` : ""}
 				</td></tr>`;
 		}
@@ -1056,7 +1085,7 @@ frappe.provide("shopify");
 			this.show_grid(true);
 			const $grid = this.$main.find(".scat-grid");
 			if (!this.rows.length) {
-				const filtered = Object.keys(this.filters).length;
+				const filtered = Object.keys(this.active_filters()).length;
 				$grid.html(`<div class="scat-empty">
 					<div class="scat-empty-title">${filtered ? __("No photos match these filters") : __("Nothing here")}</div>
 					<p>${esc(filtered ? __("Try another brand or group, or clear the filters.") : BUCKETS[this.bucket].empty)}</p>
@@ -1154,6 +1183,7 @@ frappe.provide("shopify");
 			const reviewer = this.meta && !this.meta.can_manage;
 			const actions = (BUCKETS[this.bucket].actions || [])
 				.filter((k) => k !== "prices" || price_sync)
+				.filter((k) => this.offers(k))
 				.filter((k) => k !== "approve_ai" || (this.meta.images && this.meta.images.ai))
 				.filter((k) => !reviewer || ACTIONS[k].review)
 				.map((k) => [k, ACTIONS[k]]);
@@ -1172,6 +1202,15 @@ frappe.provide("shopify");
 					.map(([k, a], i) => `<button class="scat-btn ${i ? "" : "is-primary"} scat-sel-act" data-action="${k}">${icon(a.icon)}${esc(a.label)}</button>`)
 					.join("")}
 				<button class="scat-btn scat-sel-clear">${__("Clear")}</button>`);
+		}
+
+		// in "All products" some actions only make sense for part of the list
+		offers(kind) {
+			if (this.bucket !== "all") return true;
+			const f = this.filters;
+			if (kind === "find_images") return !!(this.meta.images && this.meta.images.enabled) && (!this.all_matching || f.photo === "without");
+			if (kind === "publish") return !this.all_matching || (!!f.shopify && f.shopify !== "no");
+			return true;
 		}
 
 		run_action(kind, keys) {
@@ -1209,7 +1248,7 @@ frappe.provide("shopify");
 					args[action.key === "item_code" ? "item_codes" : "product_ids"] = JSON.stringify(keys);
 				}
 			} else {
-				args = { bucket: this.bucket, filters: JSON.stringify(this.filters) };
+				args = { bucket: this.bucket, filters: JSON.stringify(this.active_filters()) };
 			}
 
 			if (kind === "prices") {
@@ -1238,7 +1277,7 @@ frappe.provide("shopify");
 			}
 			const args = keys
 				? { [action.key === "name" ? "names" : "item_codes"]: JSON.stringify(keys) }
-				: { bucket: this.bucket, filters: JSON.stringify(this.filters) };
+				: { bucket: this.bucket, filters: JSON.stringify(this.active_filters()) };
 			const count = keys ? keys.length : this.total;
 			const photos = count === 1 ? __("1 photo") : __("{0} photos", [num(count)]);
 			const products = count === 1 ? __("1 product") : __("{0} products", [num(count)]);
@@ -1460,7 +1499,7 @@ frappe.provide("shopify");
 
 		// ------------------------------------------------------------ export
 		export_csv() {
-			const params = new URLSearchParams({ bucket: this.bucket, filters: JSON.stringify(this.filters) });
+			const params = new URLSearchParams({ bucket: this.bucket, filters: JSON.stringify(this.active_filters()) });
 			window.open(`/api/method/${API}export_catalogue?${params.toString()}`);
 		}
 

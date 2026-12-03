@@ -62,9 +62,29 @@ BUCKETS = {
 	" and p.img_active = 0",
 }
 
-# "Get photos": products whose brand has an image source, narrowed by the
-# section's own switches (filters ph_stock, ph_shopify, ph_nophoto, ph_disabled)
-PHOTO_SWITCHES = ("ph_stock", "ph_shopify", "ph_nophoto", "ph_disabled")
+# Views that ask for an action: the Products badge counts products in any of them
+ATTENTION = (
+	"not_in_shopify", "partial", "missing_price", "price_diff", "needs_fix", "pending", "disabled_live",
+)
+
+# Filters that combine with any product view and with each other
+FACETS = {
+	"shopify": {
+		"no": "p.product_id is null",
+		"yes": "p.product_id is not null",
+		"published": "p.shopify_status = 'active' and p.published = 1",
+		"unpublished": BUCKETS["not_published"],
+		"partly": "p.product_id is not null and p.unlinked > 0",
+	},
+	"stock": {"yes": "p.stock > 0", "no": "p.stock <= 0"},
+	"price": {"has": "p.max_rate > 0", "missing": "p.unpriced > 0", "differs": "p.price_diffs > 0"},
+	"photo": {
+		"without": "ifnull(p.shopify_image, '') = '' and p.img_active = 0",
+		"review": "p.img_waiting > 0",
+		"has": "(ifnull(p.shopify_image, '') <> '' or p.img_active > 0)",
+	},
+	"state": {"enabled": "p.disabled = 0", "disabled": "p.disabled = 1"},
+}
 
 
 def photo_condition(options: dict) -> str:
@@ -82,17 +102,9 @@ def photo_condition(options: dict) -> str:
 	return "(" + " and ".join(conds) + ")"
 
 
-def _photo_options(filters: dict) -> dict:
-	return {
-		"in_stock": filters.get("ph_stock"),
-		"in_shopify": filters.get("ph_shopify"),
-		"without_photo": filters.get("ph_nophoto"),
-		"include_disabled": filters.get("ph_disabled"),
-	}
-
-
 def _bucket_conds(filters: dict) -> dict:
-	return dict(BUCKETS, img_get=photo_condition(_photo_options(filters)))
+	# Find photos: enabled products only, unless the State filter says otherwise
+	return dict(BUCKETS, img_get=photo_condition({"include_disabled": bool(filters.get("state"))}))
 
 
 # Photo sections: rows are photos (Shopify Product Image), not products
@@ -327,6 +339,9 @@ def _context(filters: dict):
 		)
 	if cint(filters.get("has_price")):
 		conds.append("p.max_rate > 0")
+	for key, choices in FACETS.items():
+		if filters.get(key) in choices:
+			conds.append(f"({choices[filters[key]]})")
 	for key in ("brand", "item_group", "gender"):
 		if filters.get(key):
 			values[key] = filters[key]
@@ -360,7 +375,7 @@ def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_de
 		counts = _image_counts(filters) if cint(with_counts) else None
 		rows = _image_rows(bucket, filters, start, page_length)
 		return {"rows": rows, "total": counts.get(bucket, 0) if counts else None, "counts": counts,
-			"start": start, "page_length": page_length}
+			"nav": {"photos": _photo_badge()} if counts else None, "start": start, "page_length": page_length}
 	base, where, values = _context(filters)
 	only_values = {}
 	_only_shopify_where(filters, only_values)
@@ -410,6 +425,7 @@ def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_de
 		"rows": rows,
 		"total": counts.get(bucket, 0) if counts else None,
 		"counts": counts,
+		"nav": _nav_counts() if counts else None,
 		"start": start,
 		"page_length": page_length,
 	}
@@ -429,6 +445,27 @@ def photo_candidates(options: dict, limit=200) -> list:
 		order by p.stock desc, p.item_name limit {cint(limit)}""",
 		values,
 	)
+
+
+NAV_KEY = "shopify_catalogue:nav"
+
+
+def _nav_counts() -> dict:
+	"""Sidebar badges: what needs attention in each section, whatever filters are
+	set on the page. Kept for a minute (the same rollup as the page counts)."""
+	nav = frappe.cache().get_value(NAV_KEY, expires=True)
+	if nav is None:
+		base, where, values = _context({})
+		attention = " or ".join(f"({BUCKETS[key]})" for key in ATTENTION)
+		products = frappe.db.sql(f"select count(*) from {base} where {where} and ({attention})", values)[0][0]
+		only = frappe.db.sql(f"select count(*) from `tab{SNAPSHOT}` sp where {_only_shopify_where({}, {})}")[0][0]
+		nav = {"products": cint(products), "shopify": cint(only)}
+		frappe.cache().set_value(NAV_KEY, nav, expires_in_sec=60)
+	return dict(nav, photos=_photo_badge())
+
+
+def _photo_badge() -> int:
+	return frappe.db.count(IMAGE, {"status": ["in", ("Checked", "Failed")]})
 
 
 def _image_where(filters: dict, values: dict) -> str:
