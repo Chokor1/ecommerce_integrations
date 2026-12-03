@@ -118,8 +118,10 @@ frappe.provide("shopify");
 		},
 		{
 			key: "photos",
-			label: __("Photos"),
-			icon: "image",
+			label: __("AI Studio"),
+			// sparkles: the desk icon set has none
+			svg: `<svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true">
+				<path d="M6.5 2.5l1.1 3.4 3.4 1.1-3.4 1.1-1.1 3.4-1.1-3.4L2 7l3.4-1.1z"/><path d="M12.2 10l.6 1.7 1.7.6-1.7.6-.6 1.7-.6-1.7-1.7-.6 1.7-.6z"/></svg>`,
 			views: [
 				{
 					key: "img_get",
@@ -725,7 +727,7 @@ frappe.provide("shopify");
 				.map(
 					(g) => `
 				<button class="scat-link" data-section="${g.key}" title="${esc(g.label)}" aria-label="${esc(g.label)}">
-					<span class="scat-link-icon">${icon(g.icon)}</span>
+					<span class="scat-link-icon">${g.svg || icon(g.icon)}</span>
 					<span class="scat-link-label">${esc(g.label)}</span>
 					<span class="scat-count is-zero" data-nav="${g.key}"></span>
 				</button>`
