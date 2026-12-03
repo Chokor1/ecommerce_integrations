@@ -441,7 +441,7 @@ def photo_candidates(options: dict, limit=200) -> list:
 		f"""select p.item_code from {base} where {where} and {photo_condition(options)}
 			and p.img_active = 0
 			and not exists (select 1 from `tab{EVENT}` ev where ev.product = p.item_code
-				and ev.event = 'not_found' and ev.at > now() - interval {NOT_FOUND_RECHECK_DAYS} day)
+				and ev.event in ('not_found', 'skipped') and ev.at > now() - interval {NOT_FOUND_RECHECK_DAYS} day)
 		order by p.stock desc, p.item_name limit {cint(limit)}""",
 		values,
 	)

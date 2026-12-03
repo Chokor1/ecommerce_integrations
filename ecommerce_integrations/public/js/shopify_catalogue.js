@@ -259,6 +259,7 @@ frappe.provide("shopify");
 		source_paused: __("Brand image server paused"),
 		ai_checked: __("Checked by AI"),
 		ai_stopped: __("AI check stopped"),
+		skipped: __("Nightly run: nothing to do"),
 	};
 	// the AI's opinion on a photo, from its stored verdict
 	const ai_of = (r) => {

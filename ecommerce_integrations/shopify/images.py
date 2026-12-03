@@ -604,7 +604,10 @@ def product_context(product) -> str:
 
 
 def _openai(setting, content):
-	from openai import APIConnectionError, APIStatusError, OpenAI
+	try:
+		from openai import APIConnectionError, APIStatusError, OpenAI
+	except ImportError:
+		raise AIStop(_("The OpenAI library isn't installed on this server (bench setup requirements)"))
 
 	key = ai_key(setting)
 	if not key:
@@ -1066,7 +1069,11 @@ def find_cycle() -> None:
 		for done, product in enumerate(products, 1):
 			try:
 				get_photos(product, setting)
-			except (NothingToDo, SourceUnavailable, ImageFailed):
+			except NothingToDo as e:
+				# remembered, so products that can't be found (code outside the brand's
+				# pattern, every photo rejected) don't take a place every night
+				log_event("skipped", product=product, details={"reason": cstr(e)})
+			except (SourceUnavailable, ImageFailed):
 				pass
 			except AIStop as e:
 				log_event("ai_stopped", details={"reason": cstr(e)})
