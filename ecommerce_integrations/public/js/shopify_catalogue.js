@@ -198,7 +198,7 @@ frappe.provide("shopify");
 			group: "todo",
 			label: __("Data & sync"),
 			icon: "refresh",
-			filters: ["brand", "item_group"],
+			filters: ["stock", "brand", "item_group"],
 			more: [],
 			views: [
 				{
