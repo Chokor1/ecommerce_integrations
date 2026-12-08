@@ -920,6 +920,7 @@ def _apply_status(rec, node) -> str:
 	if status == "READY":
 		_set(rec, status="Live", live_at=now())
 		log_event("live", product=rec.product, image=rec.name, details={"media": rec.shopify_media_id})
+		_publish_product_with_photo(rec)
 		return "Live"
 	if status != "FAILED":
 		return "Publishing"
@@ -941,6 +942,37 @@ def _apply_status(rec, node) -> str:
 	_set(rec, status="Failed", shopify_media_id=None, last_error=message)
 	log_event("failed", product=rec.product, image=rec.name, details={"stage": "processing", "error": message})
 	return "Failed"
+
+
+def _publish_product_with_photo(rec) -> None:
+	"""Setting "Publish products once they have a photo": the first live photo
+	puts an enabled product with stock on the online store. Done once per
+	product, so a product someone took off the store later stays off."""
+	setting = _setting()
+	if not cint(setting.get("image_publish_product")) or trial_mode(setting):
+		return
+	product_id = rec.shopify_product_id or shopify_product_id(rec.product)
+	if not product_id or frappe.db.exists(EVENT, {"product": rec.product, "event": "product_published"}):
+		return
+	from ecommerce_integrations.shopify.catalogue import SkipProduct, _mapping, _publish_product
+
+	if frappe.db.get_value("Item", rec.product, "disabled"):
+		return
+	warehouses = tuple(_mapping()) or ("",)
+	stock = frappe.db.sql(
+		"""select sum(b.actual_qty) from tabBin b join tabItem i on i.name = b.item_code
+		where b.warehouse in %s and (i.name = %s or i.variant_of = %s)""",
+		(warehouses, rec.product, rec.product),
+	)[0][0]
+	if flt(stock) <= 0:
+		return
+	try:
+		note = _publish_product(product_id)
+		log_event("product_published", product=rec.product, image=rec.name, actor_type="Rule", details={"reason": note})
+	except SkipProduct:
+		pass
+	except Exception as e:
+		log_event("product_publish_failed", product=rec.product, image=rec.name, actor_type="Rule", details={"error": cstr(e)[:300]})
 
 
 def _remove_media(rec) -> None:
@@ -1045,10 +1077,27 @@ def run_nightly() -> None:
 		_enqueue("ecommerce_integrations.shopify.images.find_cycle", FIND_JOB)
 
 
-def find_cycle() -> None:
+NIGHT_KEY = "shopify_images:done_tonight"
+FIND_BATCH_SECONDS = 15 * 60
+
+
+def _past_stop_time(setting) -> bool:
+	"""The automatic run stops at the "Stop by" time (a morning hour)."""
+	from frappe.utils import get_time, nowtime
+
+	stop = setting.get("image_auto_stop_at")
+	if not stop:
+		return False
+	now_t, stop_t = get_time(nowtime()), get_time(stop)
+	return stop_t <= now_t < get_time("18:00:00")
+
+
+def find_cycle(continued=0) -> None:
 	"""Automatic run: products chosen by the switches in Shopify Setting are
 	looked up and checked by the AI. Sure matches are approved only when
-	auto-approve is on; the 15-minute run publishes them (not in trial mode)."""
+	auto-approve is on; the 15-minute run publishes them (not in trial mode).
+	Works in 15-minute batches, queued again behind other Shopify work, until
+	the night's limit or the "Stop by" time."""
 	from ecommerce_integrations.shopify.activity import Tracker
 	from ecommerce_integrations.shopify.catalogue import photo_candidates
 
@@ -1056,6 +1105,11 @@ def find_cycle() -> None:
 	if not is_enabled(setting):
 		return
 	frappe.set_user("Administrator")
+	cache = frappe.cache()
+	done = 0 if not cint(continued) else cint(cache.get_value(NIGHT_KEY, expires=True))
+	limit = cint(setting.get("image_auto_limit")) or 200
+	if done >= limit or _past_stop_time(setting):
+		return
 	products = photo_candidates(
 		{
 			"in_stock": setting.get("image_auto_in_stock"),
@@ -1063,10 +1117,14 @@ def find_cycle() -> None:
 			"without_photo": setting.get("image_auto_without_photo"),
 			"include_disabled": not cint(setting.get("image_auto_enabled")),
 		},
-		limit=cint(setting.get("image_auto_limit")) or 200,
+		limit=limit - done,
 	)
-	with Tracker("images_find", _("Looking for photos"), total=len(products), queue="shopify") as tracker:
-		for done, product in enumerate(products, 1):
+	began = time.monotonic()
+	with Tracker("images_find", _("Looking for photos"), total=limit, queue="shopify") as tracker:
+		for position, product in enumerate(products, 1):
+			if _past_stop_time(setting):
+				log_event("auto_run_stopped", details={"reason": "stop time", "done": done})
+				break
 			try:
 				get_photos(product, setting)
 			except NothingToDo as e:
@@ -1080,5 +1138,19 @@ def find_cycle() -> None:
 				frappe.db.commit()
 				break
 			frappe.db.commit()
-			tracker.step(done)
+			done += 1
+			cache.set_value(NIGHT_KEY, done, expires_in_sec=20 * 3600)
+			tracker.step(done, force=True)
 			time.sleep(0.2)  # be polite to the brands' servers
+			if position < len(products) and time.monotonic() - began > FIND_BATCH_SECONDS:
+				frappe.enqueue(
+					"ecommerce_integrations.shopify.images.find_cycle", queue=_find_queue(),
+					timeout=3600, job_name=FIND_JOB, continued=1,
+				)
+				return
+
+
+def _find_queue() -> str:
+	from ecommerce_integrations.shopify.catalogue import _catalogue_queue
+
+	return _catalogue_queue()

@@ -34,11 +34,13 @@ IMAGE = "Shopify Product Image"
 PAGE_LENGTH = 50
 PAGE_LENGTHS = (20, 50, 100, 500)
 EXPORT_LIMIT = 20000
-BULK_LIMIT = 5000
+BULK_LIMIT = 20000
+CHUNK_SECONDS = 180  # a job hands the queue back to other Shopify work this often
 MAX_VARIANTS = 100  # Shopify REST limit per product
 
 JOB_KEY = "shopify_catalogue:job"
 JOB_NAME = "shopify.catalogue.job"
+JOB_TARGETS_KEY = "shopify_catalogue:job_targets"
 REFRESH_JOB_NAME = "shopify.catalogue.refresh"
 REFRESHED_KEY = "shopify_catalogue:refreshed_at"
 RETRY_METHOD = "ecommerce_integrations.shopify.product.retry_item_upload"
@@ -56,16 +58,16 @@ BUCKETS = {
 	" and (p.shopify_status <> 'active' or p.published = 0)",
 	"no_stock": "p.product_id is not null and p.stock <= 0 and p.shopify_status = 'active'",
 	"price_diff": "p.product_id is not null and p.price_diffs > 0",
+	# in stock and in Shopify, but customers can't see it
+	"to_publish": "p.product_id is not null and p.disabled = 0 and p.stock > 0 and p.shopify_status is not null"
+	" and (p.shopify_status <> 'active' or p.published = 0)",
+	# customers see it, but there is nothing to sell
+	"live_no_stock": "p.product_id is not null and p.stock <= 0 and p.shopify_status = 'active' and p.published = 1",
 	"needs_fix": "p.needs_fix = 1",
 	# in Shopify without a photo, and none found or on its way
 	"img_missing": "p.product_id is not null and p.disabled = 0 and ifnull(p.shopify_image, '') = ''"
 	" and p.img_active = 0",
 }
-
-# Views that ask for an action: the Products badge counts products in any of them
-ATTENTION = (
-	"not_in_shopify", "partial", "missing_price", "price_diff", "needs_fix", "pending", "disabled_live",
-)
 
 # Filters that combine with any product view and with each other
 FACETS = {
@@ -79,8 +81,10 @@ FACETS = {
 	"stock": {"yes": "p.stock > 0", "no": "p.stock <= 0"},
 	"price": {"has": "p.max_rate > 0", "missing": "p.unpriced > 0", "differs": "p.price_diffs > 0"},
 	"photo": {
-		"without": "ifnull(p.shopify_image, '') = '' and p.img_active = 0",
+		"in_shopify": "ifnull(p.shopify_image, '') <> ''",
+		"found": "ifnull(p.shopify_image, '') = '' and p.img_active > 0",
 		"review": "p.img_waiting > 0",
+		"without": "ifnull(p.shopify_image, '') = '' and p.img_active = 0",
 		"has": "(ifnull(p.shopify_image, '') <> '' or p.img_active > 0)",
 	},
 	"state": {"enabled": "p.disabled = 0", "disabled": "p.disabled = 1"},
@@ -375,26 +379,12 @@ def get_catalogue(bucket="not_in_shopify", filters=None, start=0, sort="stock_de
 		counts = _image_counts(filters) if cint(with_counts) else None
 		rows = _image_rows(bucket, filters, start, page_length)
 		return {"rows": rows, "total": counts.get(bucket, 0) if counts else None, "counts": counts,
-			"nav": {"photos": _photo_badge()} if counts else None, "start": start, "page_length": page_length}
+			"nav": _image_counts({}) if counts else None, "start": start, "page_length": page_length}
 	base, where, values = _context(filters)
 	only_values = {}
 	_only_shopify_where(filters, only_values)
 
-	counts = None
-	if cint(with_counts):
-		counts = frappe.db.sql(
-			f"select {', '.join(f'sum({cond}) as `{key}`' for key, cond in _bucket_conds(filters).items())} from {base} where {where}",
-			values,
-			as_dict=1,
-		)[0]
-		counts = {key: cint(value) for key, value in counts.items()}
-		counts["only_shopify"] = cint(
-			frappe.db.sql(
-				f"select count(*) from `tab{SNAPSHOT}` sp where {_only_shopify_where(filters, {})}",
-				only_values,
-			)[0][0]
-		)
-		counts.update(_image_counts(filters))
+	counts = _counts(filters) if cint(with_counts) else None
 
 	if bucket in IMAGE_BUCKETS:
 		rows = _image_rows(bucket, filters, start, page_length)
@@ -451,21 +441,13 @@ NAV_KEY = "shopify_catalogue:nav"
 
 
 def _nav_counts() -> dict:
-	"""Sidebar badges: what needs attention in each section, whatever filters are
-	set on the page. Kept for a minute (the same rollup as the page counts)."""
+	"""Rows in every view with no filter, for the sidebar. Kept for a minute (the
+	same rollup as the page counts); photo counts are always fresh."""
 	nav = frappe.cache().get_value(NAV_KEY, expires=True)
 	if nav is None:
-		base, where, values = _context({})
-		attention = " or ".join(f"({BUCKETS[key]})" for key in ATTENTION)
-		products = frappe.db.sql(f"select count(*) from {base} where {where} and ({attention})", values)[0][0]
-		only = frappe.db.sql(f"select count(*) from `tab{SNAPSHOT}` sp where {_only_shopify_where({}, {})}")[0][0]
-		nav = {"products": cint(products), "shopify": cint(only)}
+		nav = _counts({})
 		frappe.cache().set_value(NAV_KEY, nav, expires_in_sec=60)
-	return dict(nav, photos=_photo_badge())
-
-
-def _photo_badge() -> int:
-	return frappe.db.count(IMAGE, {"status": ["in", ("Checked", "Failed")]})
+	return dict(nav, **_image_counts({}))
 
 
 def _image_where(filters: dict, values: dict) -> str:
@@ -509,6 +491,22 @@ def _image_rows(bucket, filters, start, page_length) -> list:
 		values,
 		as_dict=1,
 	)
+
+
+def _counts(filters: dict) -> dict:
+	"""Rows in every view, for the given filters."""
+	base, where, values = _context(filters)
+	only_values = {}
+	only_where = _only_shopify_where(filters, only_values)
+	counts = frappe.db.sql(
+		f"select {', '.join(f'sum({cond}) as `{key}`' for key, cond in _bucket_conds(filters).items())} from {base} where {where}",
+		values,
+		as_dict=1,
+	)[0]
+	counts = {key: cint(value) for key, value in counts.items()}
+	counts["only_shopify"] = cint(frappe.db.sql(f"select count(*) from `tab{SNAPSHOT}` sp where {only_where}", only_values)[0][0])
+	counts.update(_image_counts(filters))
+	return counts
 
 
 def _add_store_stock(rows) -> None:
@@ -584,6 +582,7 @@ def _images_state(setting) -> dict:
 		"ai_spent": round(images.ai_spent_this_month(), 4),
 		"ai_budget": flt(setting.get("image_ai_monthly_budget")),
 		"auto_approve": bool(cint(setting.get("image_auto_approve"))),
+		"publish_product": bool(cint(setting.get("image_publish_product"))),
 		"nightly": bool(cint(setting.get("image_find_nightly"))),
 		"per_product": images.photos_per_product(setting),
 		"sources": frappe.get_all("Shopify Image Source", filters={"enabled": 1}, pluck="brand"),
@@ -859,6 +858,8 @@ JOB_LABELS = {
 	"publish": "Publishing",
 	"import": "Importing from Shopify",
 	"prices": "Updating prices",
+	"unpublish": "Hiding from the online store",
+	"archive": "Archiving in Shopify",
 	"find_images": "Looking for photos",
 	"get_publish": "Getting and publishing photos",
 	"ai_check": "AI photo check",
@@ -904,6 +905,7 @@ def _get_job():
 	if job and job.get("status") in ("queued", "running") and not _is_queued(JOB_NAME):
 		# the worker died or was restarted mid-run
 		job["status"] = "stopped"
+		job["stopped_reason"] = job.get("stopped_reason") or _("The server restarted during the task. Resume carries on from where it stopped.")
 		frappe.cache().set_value(JOB_KEY, job)
 	return job
 
@@ -961,14 +963,38 @@ def _start_job(kind: str, targets: list):
 		"stop": False,
 	}
 	frappe.cache().set_value(JOB_KEY, job)
+	frappe.cache().set_value(JOB_TARGETS_KEY, targets)
+	_enqueue_job(kind, 0, queue)
+	return job
+
+
+def _enqueue_job(kind: str, start: int, queue: str) -> None:
 	frappe.enqueue(
 		"ecommerce_integrations.shopify.catalogue.run_job",
 		queue=queue,
-		timeout=6 * 3600,
+		timeout=3600,
 		job_name=JOB_NAME,
 		kind=kind,
-		targets=targets,
+		start=start,
 	)
+
+
+@frappe.whitelist()
+def resume_job():
+	"""Carry on a task that was stopped or interrupted, from where it stopped."""
+	_check_access()
+	job = _get_job()
+	targets = frappe.cache().get_value(JOB_TARGETS_KEY) or []
+	if not job or job.get("status") in ("queued", "running"):
+		frappe.throw(_("Nothing to resume."))
+	start = cint(job.get("next"))
+	if start >= len(targets):
+		frappe.throw(_("That task has nothing left to do."))
+	queue = _catalogue_queue()
+	job.update({"status": "queued", "queue": queue, "stop": False, "stopped_reason": None, "finished_at": None,
+		"user": frappe.session.user})
+	frappe.cache().set_value(JOB_KEY, job)
+	_enqueue_job(job["kind"], start, queue)
 	return job
 
 
@@ -982,6 +1008,21 @@ def send_to_shopify(item_codes=None, bucket=None, filters=None):
 def publish(product_ids=None, bucket=None, filters=None):
 	_check_access()
 	return _start_job("publish", _resolve_targets(product_ids, bucket, filters, key="product_id"))
+
+
+@frappe.whitelist()
+def unpublish(product_ids=None, bucket=None, filters=None):
+	"""Hide products from the online store; they stay in Shopify, Active."""
+	_check_access()
+	return _start_job("unpublish", _resolve_targets(product_ids, bucket, filters, key="product_id"))
+
+
+@frappe.whitelist()
+def archive(product_ids=None, bucket=None, filters=None):
+	"""Archive products in Shopify: off every channel, kept with their history;
+	Publish brings them back."""
+	_check_access()
+	return _start_job("archive", _resolve_targets(product_ids, bucket, filters, key="product_id"))
 
 
 @frappe.whitelist()
@@ -1163,12 +1204,18 @@ def stop_job():
 	return job
 
 
-def run_job(kind: str, targets: list):
+def run_job(kind: str, targets=None, start=0):
+	"""Work through a Catalogue task in batches of about CHUNK_SECONDS: after each,
+	the rest is queued again behind whatever else waits on the Shopify queue
+	(stock sync, no-stock update), so a run over thousands of products never
+	holds the queue for hours and survives a restart (Resume)."""
 	from ecommerce_integrations.shopify.product import _is_database_error, _is_shop_wide_error, _short_error
 
 	handler = {
 		"send": _send_product,
 		"publish": _publish_product,
+		"unpublish": _unpublish_product,
+		"archive": _archive_product,
 		"import": _import_product,
 		"prices": _update_product_prices,
 		"find_images": _find_images,
@@ -1177,23 +1224,35 @@ def run_job(kind: str, targets: list):
 		"publish_images": _publish_image,
 	}[kind]
 	cache = frappe.cache()
+	if targets is None:
+		targets = cache.get_value(JOB_TARGETS_KEY) or []
+	start = cint(start)
+	job = cache.get_value(JOB_KEY) or {}
+	if job.get("status") not in ("queued", "running"):
+		return  # stopped while this batch waited
 	# The caller passed the role check when the job was queued; items and links
 	# are created with full rights so a Shopify Catalogue Manager needs no
 	# separate permissions on Item / Ecommerce Item. The job records who asked.
 	frappe.set_user("Administrator")
 	frappe.flags.in_shopify_item_upload = True  # outages are reported here, not logged per call
+	frappe.flags.shopify_image_actor = job.get("user")  # photo history records who asked
 	from ecommerce_integrations.shopify import activity
 
-	job = cache.get_value(JOB_KEY) or {}
-	frappe.flags.shopify_image_actor = job.get("user")  # photo history records who asked
-	job.update({"status": "running", "running_since": now()})
+	job.update({"status": "running", "running_since": job.get("running_since") or now(), "next": start})
 	cache.set_value(JOB_KEY, job)
-	activity.start("catalogue_job", _(JOB_LABELS.get(kind, kind)), total=len(targets), queue=job.get("queue", "long"))
+	if start:
+		activity.start("catalogue_job", _(JOB_LABELS.get(kind, kind)), total=len(targets), queue=job.get("queue", "long"))
+		activity.progress("catalogue_job", cint(job.get("done")), force=True)
+	else:
+		activity.start("catalogue_job", _(JOB_LABELS.get(kind, kind)), total=len(targets), queue=job.get("queue", "long"))
 
-	for target in targets:
+	began = time.monotonic()
+	end = "finished"
+	for index in range(start, len(targets)):
+		target = targets[index]
 		job = cache.get_value(JOB_KEY) or {}
 		if job.get("stop"):
-			job["status"] = "stopped"
+			end = "stopped"
 			break
 		job["current"] = target
 		cache.set_value(JOB_KEY, job)
@@ -1211,26 +1270,38 @@ def run_job(kind: str, targets: list):
 			frappe.clear_last_message()
 			outcome, note = "failed", _short_error(e)
 			if _is_shop_wide_error(e):
-				job = cache.get_value(JOB_KEY) or job
-				_record(job, target, outcome, note)
-				job["status"] = "stopped"
+				# not counted: Resume tries this one again
 				from ecommerce_integrations.shopify.images import AIStopped
 
+				job = cache.get_value(JOB_KEY) or job
 				job["stopped_reason"] = note if isinstance(e, AIStopped) else _("Shopify is not answering ({0}). Try again later.").format(note)
+				end = "stopped"
 				break
 		frappe.db.commit()
 
 		job = cache.get_value(JOB_KEY) or job
 		_record(job, target, outcome, note)
+		job["next"] = index + 1
 		cache.set_value(JOB_KEY, job)
 		activity.progress("catalogue_job", job["done"])
-		if kind != "prices":  # price pushes pace themselves on Shopify's call-limit header
+		if kind not in ("prices",):  # price pushes pace themselves on Shopify's call-limit header
 			time.sleep(0.5)  # Shopify REST allows about 2 calls per second
-	else:
-		job = cache.get_value(JOB_KEY) or {}
-		job["status"] = "finished"
+		if index + 1 < len(targets) and time.monotonic() - began > CHUNK_SECONDS:
+			if (cache.get_value(JOB_KEY) or {}).get("stop"):
+				end = "stopped"
+				break
+			# let other Shopify work through, then carry on with the rest
+			job["current"] = None
+			job["batches"] = cint(job.get("batches")) + 1
+			cache.set_value(JOB_KEY, job)
+			_enqueue_job(kind, index + 1, job.get("queue", "long"))
+			frappe.flags.in_shopify_item_upload = False
+			frappe.flags.shopify_image_actor = None
+			return
 
 	frappe.flags.in_shopify_item_upload = False
+	job = cache.get_value(JOB_KEY) or job
+	job["status"] = end
 	if kind in ("publish_images", "get_publish") and job.get("ok"):
 		_follow_published_photos()
 	frappe.flags.shopify_image_actor = None
@@ -1238,6 +1309,7 @@ def run_job(kind: str, targets: list):
 	job["current"] = None
 	job["finished_at"] = now()
 	cache.set_value(JOB_KEY, job)
+	frappe.cache().delete_value(NAV_KEY)
 	frappe.publish_realtime("shopify_catalogue_job", job, user=job.get("user"))
 
 
@@ -1480,6 +1552,35 @@ def _publish_product(product_id: str) -> str:
 	sp._save_product(product)
 	remember_product(product)
 	return _("Active and published")
+
+
+def _unpublish_product(product_id: str) -> str:
+	return _set_visibility(product_id, "unpublish")
+
+
+def _archive_product(product_id: str) -> str:
+	return _set_visibility(product_id, "archive")
+
+
+def _set_visibility(product_id: str, change: str) -> str:
+	from ecommerce_integrations.shopify import product as sp
+
+	product = Product.find(product_id)
+	if change == "unpublish":
+		if not product.published_at:
+			remember_product(product)
+			raise SkipProduct(_("Already not on the online store"))
+		product.published = False
+		done = _("Hidden from the online store")
+	else:
+		if product.status == "archived":
+			remember_product(product)
+			raise SkipProduct(_("Already archived"))
+		product.status = "archived"
+		done = _("Archived in Shopify")
+	sp._save_product(product)
+	remember_product(product)
+	return done
 
 
 def _import_product(product_id: str) -> str:

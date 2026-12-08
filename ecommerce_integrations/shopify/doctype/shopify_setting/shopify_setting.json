@@ -62,6 +62,8 @@
   "image_auto_in_shopify",
   "image_auto_without_photo",
   "image_auto_limit",
+  "image_auto_stop_at",
+  "image_publish_product",
   "shopify_price_section",
   "sync_price_from_price_list",
   "shopify_price_list",
@@ -443,6 +445,22 @@
    "label": "Products per night"
   },
   {
+   "default": "06:00:00",
+   "depends_on": "eval:doc.image_find_nightly",
+   "description": "The night run starts at 02:30 and stops at this time, even if products are left (they come first the next night).",
+   "fieldname": "image_auto_stop_at",
+   "fieldtype": "Time",
+   "label": "Stop by"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.enable_product_images",
+   "description": "When a product's first photo is live in Shopify, an enabled product with stock goes on the online store. Once per product: if someone takes it off the store later, it stays off. Never in trial mode.",
+   "fieldname": "image_publish_product",
+   "fieldtype": "Check",
+   "label": "Publish products once they have a photo"
+  },
+  {
    "fieldname": "shopify_price_section",
    "fieldtype": "Section Break",
    "label": "Shopify Price"
@@ -605,7 +623,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-02 15:00:00.000000",
+ "modified": "2026-12-08 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "shopify",
  "name": "Shopify Setting",

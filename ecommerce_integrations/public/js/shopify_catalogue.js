@@ -25,29 +25,27 @@ frappe.provide("shopify");
 		},
 	};
 
-	// Sidebar: a few sections. Each has quick views (chips with counts) and filters
-	// that combine with any view. A view's `always` chip stays even when empty.
+	// Sidebar. "To do" lanes each hold one kind of decision, with the action that
+	// settles it; "Tools" are the photo workflow and the whole catalogue. Inside
+	// a lane, views are chips (empty ones are left out, `always` ones stay) and
+	// filters combine with them. `filters`: shown in the toolbar, `more`: behind
+	// "More filters".
 	const SECTIONS = [
 		{
-			key: "products",
-			label: __("Products"),
-			icon: "list",
+			key: "add",
+			group: "todo",
+			label: __("To add"),
+			icon: "upload",
+			filters: ["brand", "item_group", "price"],
+			more: ["gender", "store", "photo"],
 			views: [
-				{
-					key: "all",
-					label: __("All products"),
-					always: true,
-					tone: "muted",
-					actions: ["send", "publish", "prices", "find_images"],
-					desc: __("Every template and simple item in ISOFT ERP, with its Shopify side."),
-					empty: __("No products here."),
-				},
 				{
 					key: "not_in_shopify",
 					label: __("In stock, not in Shopify"),
+					always: true,
 					tone: "warn",
-					actions: ["send", "prices"],
-					desc: __("Products with stock in the Shopify stores that are not in Shopify yet."),
+					actions: ["send", "find_images", "prices"],
+					desc: __("Products with stock in the Shopify stores that are not in Shopify yet. Send creates them in Shopify, not yet on the online store."),
 					empty: __("Every product with stock in the Shopify stores is in Shopify."),
 				},
 				{
@@ -58,9 +56,66 @@ frappe.provide("shopify");
 					desc: __("In Shopify, but some variants are not. Send adds every missing variant that has a Shopify price, with or without stock."),
 					empty: __("No product in Shopify is missing variants."),
 				},
+			],
+		},
+		{
+			key: "publish",
+			group: "todo",
+			label: __("To publish"),
+			icon: "view",
+			filters: ["photo", "brand", "item_group"],
+			more: ["gender", "store", "price"],
+			views: [
+				{
+					key: "to_publish",
+					label: __("In stock, not on the store"),
+					always: true,
+					tone: "warn",
+					actions: ["publish", "find_images", "get_publish"],
+					desc: __("In Shopify with stock, but customers can't see them (Draft, or Active without the online store). Filter by photo: publish the ones that have one, let the AI find photos for the rest."),
+					empty: __("Every product with stock is on the online store."),
+				},
+			],
+		},
+		{
+			key: "takedown",
+			group: "todo",
+			label: __("To take down"),
+			icon: "restriction",
+			filters: ["brand", "item_group"],
+			more: ["gender", "store"],
+			views: [
+				{
+					key: "live_no_stock",
+					label: __("On the store, no stock"),
+					always: true,
+					tone: "bad",
+					actions: ["unpublish", "archive"],
+					desc: __("Customers can see these, but the Shopify stores have no stock. Hide them from the store, or archive them in Shopify. With \"Set products to Draft when they have no stock\" on, this is done for you every hour."),
+					empty: __("Every product on the store has stock."),
+				},
+				{
+					key: "disabled_live",
+					label: __("Disabled, still live"),
+					tone: "bad",
+					actions: ["unpublish", "archive"],
+					desc: __("Disabled in ISOFT ERP but still Active in Shopify."),
+					empty: __("No disabled product is still live in Shopify."),
+				},
+			],
+		},
+		{
+			key: "prices",
+			group: "todo",
+			label: __("Prices"),
+			icon: "money-coins-1",
+			filters: ["stock", "shopify", "brand"],
+			more: ["item_group", "gender", "store"],
+			views: [
 				{
 					key: "missing_price",
 					label: __("No Shopify price"),
+					always: true,
 					tone: "bad",
 					actions: ["prices"],
 					desc: __("Variants without a Shopify price are never sent, so they can't go live at 0. Add the price to the price list, or use Update prices if it is already there."),
@@ -69,14 +124,26 @@ frappe.provide("shopify");
 				{
 					key: "price_diff",
 					label: __("Price differs"),
+					always: true,
 					tone: "warn",
 					actions: ["prices"],
 					desc: __("Shopify shows another price than ISOFT ERP. Update prices sends the ERP price (price list + tax); this also runs every night."),
 					empty: __("Every price in Shopify matches ISOFT ERP."),
 				},
+			],
+		},
+		{
+			key: "data",
+			group: "todo",
+			label: __("Data & sync"),
+			icon: "refresh",
+			filters: ["brand", "item_group"],
+			more: [],
+			views: [
 				{
 					key: "needs_fix",
 					label: __("Data to fix"),
+					always: true,
 					tone: "bad",
 					actions: [],
 					desc: __("Variants missing a Color, Size or other attribute value, or two variants with the same values. They can't go to Shopify until the item is fixed in ISOFT ERP; open the product to see which."),
@@ -85,39 +152,29 @@ frappe.provide("shopify");
 				{
 					key: "pending",
 					label: __("Waiting to sync"),
+					always: true,
 					tone: "bad",
 					actions: [],
 					desc: __("Saves that could not reach Shopify. They are retried every 30 minutes."),
 					empty: __("Nothing is waiting: every change has reached Shopify."),
 				},
 				{
-					key: "disabled_live",
-					label: __("Disabled, still live"),
-					tone: "bad",
-					actions: [],
-					desc: __("Disabled in ISOFT ERP but still Active in Shopify. Saving the item again sets it to Draft."),
-					empty: __("No disabled product is still live in Shopify."),
-				},
-				{
-					key: "not_published",
-					label: __("Not published"),
+					key: "only_shopify",
+					label: __("Only in Shopify"),
+					always: true,
 					tone: "muted",
-					actions: ["publish", "send", "prices"],
-					desc: __("In Shopify as Draft or Archived, or Active but not on the online store."),
-					empty: __("Every product in Shopify is active and published."),
-				},
-				{
-					key: "no_stock",
-					label: __("Live, no stock"),
-					tone: "muted",
-					actions: ["send", "prices"],
-					desc: __("Active in Shopify with no stock in the Shopify stores."),
-					empty: __("Every active product has stock in the Shopify stores."),
+					filters: [],
+					actions: ["import"],
+					desc: __("Shopify products that are not linked to any item in ISOFT ERP. Import creates the items here."),
+					empty: __("Every Shopify product is linked to an item in ISOFT ERP."),
 				},
 			],
 		},
 		{
 			key: "photos",
+			group: "tools",
+			filters: ["brand", "item_group", "gender"],
+			more: [],
 			label: __("AI Studio"),
 			// sparkles: the desk icon set has none
 			svg: `<svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true">
@@ -192,39 +249,65 @@ frappe.provide("shopify");
 			],
 		},
 		{
-			key: "shopify",
-			label: __("Only in Shopify"),
-			icon: "website",
+			key: "products",
+			group: "tools",
+			label: __("All products"),
+			icon: "list",
+			filters: ["shopify", "stock", "photo", "brand"],
+			more: ["price", "item_group", "gender", "store", "state"],
 			views: [
 				{
-					key: "only_shopify",
-					label: __("Only in Shopify"),
+					key: "all",
+					label: __("All products"),
 					always: true,
 					tone: "muted",
-					actions: ["import"],
-					desc: __("Shopify products that are not linked to any item in ISOFT ERP. Import creates the items here."),
-					empty: __("Every Shopify product is linked to an item in ISOFT ERP."),
+					actions: ["send", "publish", "unpublish", "archive", "prices", "find_images"],
+					desc: __("Every template and simple item in ISOFT ERP with its Shopify side. Combine the filters to find any group of products."),
+					empty: __("No products here."),
 				},
 			],
 		},
 	];
+	const GROUP_LABELS = { todo: __("To do"), tools: __("Tools") };
+	// a lane's badge: the views that ask for an action
+	const BADGE = {
+		add: ["not_in_shopify", "partial"],
+		publish: ["to_publish"],
+		takedown: ["live_no_stock", "disabled_live"],
+		prices: ["missing_price", "price_diff"],
+		data: ["needs_fix", "pending", "only_shopify"],
+		photos: ["img_review", "img_failed"],
+	};
 	// Filters of product lists: [key, label when not set, [[value, label]...]]
 	const FACETS = {
 		shopify: [__("Any Shopify status"), [["no", __("Not in Shopify")], ["yes", __("In Shopify")], ["published", __("Published")], ["unpublished", __("Not published")], ["partly", __("Missing variants")]]],
 		stock: [__("Any stock"), [["yes", __("In stock")], ["no", __("No stock")]]],
 		price: [__("Any price"), [["has", __("Has a Shopify price")], ["missing", __("Missing a Shopify price")], ["differs", __("Differs in Shopify")]]],
-		photo: [__("Any photo"), [["without", __("Without photo")], ["review", __("Photos to review")], ["has", __("With photos")]]],
+		photo: [__("Any photo"), [["in_shopify", __("Photo in Shopify")], ["found", __("Photos found, not in Shopify yet")], ["review", __("Photos to review")], ["without", __("No photo")]]],
 		state: [__("Enabled and disabled"), [["enabled", __("Enabled only")], ["disabled", __("Disabled only")]]],
 	};
 	const PAGE_LENGTHS = [20, 50, 100, 500];
 	const BUCKETS = {};
 	SECTIONS.forEach((g) => g.views.forEach((b) => (BUCKETS[b.key] = Object.assign(b, { section: g.key }))));
 	// sections of the older sidebar that became filters
-	const MOVED = { in_shopify: { shopify: "yes" }, img_missing: { shopify: "yes", photo: "without" } };
+	const MOVED = {
+		in_shopify: ["all", { shopify: "yes" }],
+		img_missing: ["all", { shopify: "yes", photo: "without" }],
+		not_published: ["all", { shopify: "unpublished" }],
+		no_stock: ["live_no_stock", {}],
+	};
+	// drawn here: the desk icon set has no eye-off or archive box
+	const SVG = {
+		unpublish: `<svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l11 11"/><path d="M6.6 3.7C7.1 3.6 7.5 3.5 8 3.5c3.4 0 5.6 3.2 6 4.5-.2.6-.7 1.5-1.4 2.3M10.9 11.4c-.9.6-1.9 1.1-2.9 1.1-3.4 0-5.6-3.2-6-4.5.3-.9 1-2 2.1-2.9"/><path d="M6.6 6.6a2 2 0 0 0 2.8 2.8"/></svg>`,
+		archive: `<svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="3" rx=".6"/><path d="M3 6v6.5c0 .3.2.5.5.5h9c.3 0 .5-.2.5-.5V6M6.5 8.5h3"/></svg>`,
+	};
+	const icon_of = (a) => SVG[a.svg] || icon(a.icon);
 
 	const ACTIONS = {
 		send: { label: __("Send to Shopify"), icon: "upload", method: "send_to_shopify", key: "item_code" },
 		publish: { label: __("Publish"), icon: "view", method: "publish", key: "product_id" },
+		unpublish: { label: __("Hide from store"), svg: "unpublish", method: "unpublish", key: "product_id" },
+		archive: { label: __("Archive"), svg: "archive", method: "archive", key: "product_id" },
 		import: { label: __("Import"), icon: "arrow-down-left", method: "import_from_shopify", key: "product_id" },
 		prices: { label: __("Update prices"), icon: "money-coins-1", method: "update_prices", key: "item_code" },
 		find_images: { label: __("Find photos"), icon: "search", method: "find_images", key: "item_code", photos: true },
@@ -260,6 +343,8 @@ frappe.provide("shopify");
 		ai_checked: __("Checked by AI"),
 		ai_stopped: __("AI check stopped"),
 		skipped: __("Nightly run: nothing to do"),
+		product_published: __("Product published: first photo live"),
+		product_publish_failed: __("Couldn't publish the product"),
 	};
 	// the AI's opinion on a photo, from its stored verdict
 	const ai_of = (r) => {
@@ -282,6 +367,8 @@ frappe.provide("shopify");
 	const JOB_VERBS = {
 		send: __("Sending to Shopify"),
 		publish: __("Publishing"),
+		unpublish: __("Hiding from the online store"),
+		archive: __("Archiving in Shopify"),
 		import: __("Importing from Shopify"),
 		prices: __("Updating prices"),
 		find_images: __("Looking for photos"),
@@ -295,7 +382,7 @@ frappe.provide("shopify");
 		constructor(wrapper) {
 			this.wrapper = $(wrapper);
 			this.page = wrapper.page;
-			this.bucket = store.get("bucket", "not_in_shopify");
+			this.bucket = store.get("bucket", "to_publish");
 			// filters belong to their section: one set on Products never hides photos
 			this.all_filters = store.get("section_filters", null);
 			if (!this.all_filters) {
@@ -306,10 +393,11 @@ frappe.provide("shopify");
 			this.views = store.get("views", {}) || {};
 			this.more_open = store.get("more_filters", false);
 			if (MOVED[this.bucket]) {
-				this.all_filters.products = Object.assign({}, this.all_filters.products, MOVED[this.bucket]);
-				this.bucket = "all";
+				const [bucket, filters] = MOVED[this.bucket];
+				this.all_filters.products = Object.assign({}, this.all_filters.products, filters);
+				this.bucket = bucket;
 			}
-			if (!BUCKETS[this.bucket]) this.bucket = "not_in_shopify";
+			if (!BUCKETS[this.bucket]) this.bucket = "to_publish";
 			this.sort = store.get("sort", "stock_desc");
 			if (!/_(asc|desc)$/.test(this.sort)) this.sort = "stock_desc";
 			this.page_length = PAGE_LENGTHS.includes(store.get("page_length")) ? store.get("page_length") : 50;
@@ -329,10 +417,23 @@ frappe.provide("shopify");
 		}
 
 		// the filters that apply to the current view
+		lane() {
+			return SECTIONS.find((g) => g.key === this.section);
+		}
+
+		// the filters shown, and so applied, in the current view
+		visible_filters() {
+			const view = BUCKETS[this.bucket];
+			const lane = this.lane();
+			return {
+				main: view.filters || lane.filters || [],
+				more: view.filters ? [] : lane.more || [],
+			};
+		}
+
 		filter_keys() {
-			if (this.bucket === "only_shopify") return ["search"];
-			const keys = ["search", "brand", "item_group", "gender"];
-			return is_photos(this.bucket) ? keys : keys.concat(Object.keys(FACETS), ["store"]);
+			const { main, more } = this.visible_filters();
+			return ["search", ...main, ...more];
 		}
 
 		active_filters() {
@@ -550,6 +651,13 @@ frappe.provide("shopify");
 				me.render_selbar();
 			});
 			this.$main.on("click", ".scat-job-stop", () => frappe.call(API + "stop_job").then(() => this.poll_job()));
+			this.$main.on("click", ".scat-job-resume", () =>
+				frappe.call({ method: API + "resume_job", freeze: true }).then(({ message }) => {
+					this.job = message;
+					this.render_job();
+					this.poll_job();
+				})
+			);
 			this.$main.on("click", ".scat-job-close", () => {
 				this.job_dismissed = this.job && this.job.started_at;
 				store.set("job_dismissed", this.job_dismissed);
@@ -724,15 +832,21 @@ frappe.provide("shopify");
 		// ------------------------------------------------------------ render: sidebar
 		render_nav() {
 			const reviewer = this.meta && !this.meta.can_manage;
-			const html = SECTIONS.filter((g) => !reviewer || g.key === "photos")
-				.map(
-					(g) => `
-				<button class="scat-link" data-section="${g.key}" title="${esc(g.label)}" aria-label="${esc(g.label)}">
-					<span class="scat-link-icon">${g.svg || icon(g.icon)}</span>
-					<span class="scat-link-label">${esc(g.label)}</span>
-					<span class="scat-count is-zero" data-nav="${g.key}"></span>
-				</button>`
-				)
+			const lanes = SECTIONS.filter((g) => !reviewer || g.key === "photos");
+			const html = Object.keys(GROUP_LABELS)
+				.map((group) => {
+					const items = lanes.filter((g) => g.group === group);
+					if (!items.length) return "";
+					return `<div class="scat-nav-group" role="group" aria-label="${esc(GROUP_LABELS[group])}">
+						${reviewer ? "" : `<div class="scat-nav-label">${esc(GROUP_LABELS[group])}</div>`}
+						${items.map((g) => `
+						<button class="scat-link" data-section="${g.key}" title="${esc(g.label)}">
+							<span class="scat-link-icon">${g.svg || icon(g.icon)}</span>
+							<span class="scat-link-label">${esc(g.label)}</span>
+							<span class="scat-count" data-nav="${g.key}"></span>
+						</button>`).join("")}
+					</div>`;
+				})
 				.join("");
 			this.$side.find(".scat-nav").html(html);
 			this.render_nav_active();
@@ -744,20 +858,17 @@ frappe.provide("shopify");
 			this.$side.find(`.scat-link[data-section="${this.section}"]`).addClass("is-active").attr("aria-current", "page");
 		}
 
-		// sidebar badges: what needs action, whatever filters are set
+		// lane badges: what is waiting in each, whatever filters are set
 		render_counts() {
 			const nav = this.nav || {};
-			const hint = {
-				products: __("{0} products need attention"),
-				photos: __("{0} photos to review or failed"),
-				shopify: __("{0} products only in Shopify"),
-			};
 			SECTIONS.forEach((g) => {
-				const n = nav[g.key] || 0;
+				const keys = BADGE[g.key] || [];
+				const n = keys.reduce((sum, k) => sum + (nav[k] || 0), 0);
+				const parts = keys.filter((k) => nav[k]).map((k) => `${BUCKETS[k].label}: ${num(nav[k])}`);
 				const $link = this.$side.find(`.scat-link[data-section="${g.key}"]`);
-				$link.toggleClass("has-count", !!n).attr("title", n ? `${g.label}: ${hint[g.key].replace("{0}", num(n))}` : g.label)
-					.attr("aria-label", n ? `${g.label}: ${hint[g.key].replace("{0}", num(n))}` : g.label);
-				$link.find(".scat-count").text(n ? num(n) : "").toggleClass("is-zero", !n).toggleClass("is-warn", g.key !== "shopify");
+				const text = parts.length ? `${g.label} · ${parts.join(" · ")}` : g.label;
+				$link.toggleClass("has-count", !!n).attr({ title: text, "aria-label": text });
+				$link.find(".scat-count").text(n ? num(n) : "").attr("class", `scat-count ${g.key === "data" ? "is-bad" : "is-warn"}`);
 			});
 			this.render_views();
 		}
@@ -766,7 +877,7 @@ frappe.provide("shopify");
 		render_views() {
 			const reviewer = this.meta && !this.meta.can_manage;
 			const counts = this.counts;
-			const views = SECTIONS.find((g) => g.key === this.section).views
+			const views = this.lane().views
 				.filter((b) => !reviewer || b.photos)
 				.filter((b) => b.always || b.key === this.bucket || (counts && counts[b.key]));
 			this.$main.find(".scat-views").prop("hidden", views.length < 2).html(
@@ -824,7 +935,7 @@ frappe.provide("shopify");
 				notes.push(__("Shopify's status and publication are not loaded yet. Use the refresh button at the bottom of the sidebar."));
 			}
 			let info = "";
-			if (this.meta && img.ai && img.enabled && this.section === "photos") {
+			if (this.meta && img.ai && img.enabled && ["photos", "publish"].includes(this.section)) {
 				const usd = (v) => "$" + (Number(v) || 0).toFixed(v && v < 1 ? 4 : 2);
 				info = `<div class="scat-notice is-info">${icon("review")}<span>${esc(__("AI check: {0} · {1} spent this month of {2} · {3}", [
 					img.ai_model, usd(img.ai_spent), img.ai_budget ? usd(img.ai_budget) : __("no limit"),
@@ -867,8 +978,7 @@ frappe.provide("shopify");
 						.map(([v, text]) => `<option value="${esc(v)}" ${f[key] === v ? "selected" : ""}>${esc(text)}</option>`)
 						.join("")}</select>`;
 			};
-			const main = only ? [] : photos ? ["brand", "item_group", "gender"] : ["shopify", "stock", "brand"];
-			const more = only || photos ? [] : ["price", "photo", "item_group", "gender", "store", "state"];
+			const { main, more } = this.visible_filters();
 			const set = more.filter((k) => f[k]);
 			const text_of = (k) => (choices[k][1].find(([v]) => v === f[k]) || [])[1] || f[k];
 			const html = `
@@ -1057,10 +1167,23 @@ frappe.provide("shopify");
 				<td class="scat-num">${this.price(r)}${unpriced}</td>
 				<td>${this.status_pills(r)}</td>
 				<td class="scat-col-act">
-					${this.bucket === "img_get" ? `<button class="scat-btn is-sm is-icon scat-row-act" data-action="find_images" title="${__("Find photos")}" aria-label="${__("Find photos")}">${icon("search")}</button>` : ""}
-					${can_send && this.bucket !== "img_get" ? `<button class="scat-btn is-sm is-icon scat-row-act" data-action="send" title="${esc(r.product_id ? __("Send {0} missing variants to Shopify", [num(r.missing_priced)]) : __("Send to Shopify"))}" aria-label="${__("Send to Shopify")}">${icon("upload")}</button>` : ""}
+					${this.row_actions(r)}
+					${can_send && ["not_in_shopify", "partial", "all"].includes(this.bucket) ? `<button class="scat-btn is-sm is-icon scat-row-act" data-action="send" title="${esc(r.product_id ? __("Send {0} missing variants to Shopify", [num(r.missing_priced)]) : __("Send to Shopify"))}" aria-label="${__("Send to Shopify")}">${icon("upload")}</button>` : ""}
 					${admin ? `<a class="scat-btn is-sm is-icon" href="${admin}" target="_blank" rel="noopener" title="${__("Open in Shopify")}" aria-label="${__("Open in Shopify")}">${icon("arrow-up-right")}</a>` : ""}
 				</td></tr>`;
+		}
+
+		// a lane's own one-click actions on a row
+		row_actions(r) {
+			const btn = (kind, title) => `<button class="scat-btn is-sm is-icon scat-row-act" data-action="${kind}" title="${esc(title)}" aria-label="${esc(title)}">${icon_of(ACTIONS[kind])}</button>`;
+			const img = (this.meta && this.meta.images) || {};
+			// only brands with an image server can get photos
+			const photos = img.enabled && (img.sources || []).includes(r.brand);
+			const out = [];
+			if (["img_get", "to_publish", "not_in_shopify"].includes(this.bucket) && photos && !r.img_active && !r.shopify_image) out.push(btn("find_images", __("Find photos")));
+			if (this.bucket === "to_publish") out.push(btn("publish", __("Publish")));
+			if (["live_no_stock", "disabled_live"].includes(this.bucket)) out.push(btn("unpublish", __("Hide from store")), btn("archive", __("Archive")));
+			return out.join("");
 		}
 
 		row_shopify(r) {
@@ -1202,17 +1325,20 @@ frappe.provide("shopify");
 				<span class="scat-selbar-text">${this.all_matching ? __("All <b>{0}</b> in this view", [num(n)]) : __("<b>{0}</b> selected", [num(n)])}</span>
 				${offer_all ? `<button class="scat-link-btn scat-sel-all">${__("Select all {0}", [num(this.total)])}</button>` : ""}
 				${actions
-					.map(([k, a], i) => `<button class="scat-btn ${i ? "" : "is-primary"} scat-sel-act" data-action="${k}">${icon(a.icon)}${esc(a.label)}</button>`)
+					.map(([k, a], i) => `<button class="scat-btn ${i ? "" : "is-primary"} scat-sel-act" data-action="${k}">${icon_of(a)}${esc(a.label)}</button>`)
 					.join("")}
 				<button class="scat-btn scat-sel-clear">${__("Clear")}</button>`);
 		}
 
 		// in "All products" some actions only make sense for part of the list
 		offers(kind) {
+			const photos = !!(this.meta.images && this.meta.images.enabled);
+			if (["find_images", "get_publish"].includes(kind) && !photos) return false;
+			if (kind === "get_publish" && this.meta.images.trial) return false;
 			if (this.bucket !== "all") return true;
 			const f = this.filters;
-			if (kind === "find_images") return !!(this.meta.images && this.meta.images.enabled) && (!this.all_matching || f.photo === "without");
-			if (kind === "publish") return !this.all_matching || (!!f.shopify && f.shopify !== "no");
+			if (kind === "find_images") return !this.all_matching || f.photo === "without";
+			if (["publish", "unpublish", "archive"].includes(kind)) return !this.all_matching || (!!f.shopify && f.shopify !== "no");
 			return true;
 		}
 
@@ -1266,6 +1392,10 @@ frappe.provide("shopify");
 						: __("New products are created as Draft; use Publish when they are ready.")) +
 					"<br>" + __("Variants without a Shopify price are left out."),
 				publish: __("Set {0} Active and publish them to the online store?", [what]),
+				unpublish: __("Hide {0} from the online store?", [what]) + "<br><br>" +
+					__("They stay in Shopify as they are, with stock and prices still kept up to date. Publish puts them back."),
+				archive: __("Archive {0} in Shopify?", [what]) + "<br><br>" +
+					__("They leave the online store and every other sales channel, but Shopify keeps their details, photos and history. Publish brings them back."),
 				import: __("Import {0} from Shopify into ERPNext as items?", [what]),
 			};
 			frappe.confirm(messages[kind], () => this.start_job(action, args));
@@ -1464,6 +1594,8 @@ frappe.provide("shopify");
 							${job.stopped_reason ? `<div class="scat-sub is-warn">${esc(job.stopped_reason)}</div>` : ""}
 							${running && !queued && job.current ? `<div class="scat-sub">${esc(job.current)}</div>` : ""}</div>
 						${problems.length ? `<button class="scat-btn is-sm is-quiet scat-job-more">${this.job_open ? __("Hide details") : __("Details ({0})", [num(problems.length)])}</button>` : ""}
+						${!running && job.status === "stopped" && (job.next || 0) < job.total && this.meta.can_manage
+							? `<button class="scat-btn is-sm is-primary scat-job-resume">${__("Resume ({0} left)", [num(job.total - (job.next || 0))])}</button>` : ""}
 						${running ? `<button class="scat-btn is-sm scat-job-stop">${__("Stop")}</button>`
 							: `<button class="scat-btn is-sm is-icon is-quiet scat-job-close" aria-label="${__("Dismiss")}">${icon("close")}</button>`}
 					</div>

@@ -158,6 +158,12 @@ body.scat-page .scat { --navbar-height: 0px; }
 .scat-count.is-zero { background: none; color: var(--sc-text-3); font-weight: 500; }
 .scat-link .scat-count:empty { display: none; }
 .scat-link .scat-count.is-warn { background: var(--sc-warn-soft); color: var(--sc-warn); }
+.scat-link .scat-count.is-bad { background: var(--sc-bad-soft); color: var(--sc-bad); }
+.scat-nav-group { display: flex; flex-direction: column; gap: 1px; }
+.scat-nav-group + .scat-nav-group { margin-top: 14px; }
+.scat-nav-label { padding: 2px 8px 6px; color: var(--sc-text-3); font-size: 11.5px; font-weight: 600; }
+.scat.is-rail .scat-nav-label { display: none; }
+.scat.is-rail .scat-nav-group + .scat-nav-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--sc-line); }
 .tone-bad .scat-count:not(.is-zero) { background: var(--sc-bad-soft); color: var(--sc-bad); }
 .tone-warn .scat-count:not(.is-zero) { background: var(--sc-warn-soft); color: var(--sc-warn); }
 
@@ -326,7 +332,8 @@ body.scat-page .scat { --navbar-height: 0px; }
 .scat-table tbody tr:last-child td { border-bottom: 0; }
 .scat-num { text-align: right !important; }
 .scat-col-check { width: 40px; padding-right: 0 !important; }
-.scat-col-act { width: 84px; text-align: right !important; }
+.scat-col-act { width: 1%; white-space: nowrap; text-align: right !important; }
+.scat-col-act .scat-btn + .scat-btn { margin-left: 4px; }
 .scat-check { width: 16px; height: 16px; accent-color: var(--sc-accent); cursor: pointer; margin: 0; vertical-align: middle; }
 
 .scat-prod { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -451,6 +458,7 @@ body.scat-page .scat { --navbar-height: 0px; }
 	.scat { --sc-sb: 62px; }
 	.scat .scat-brand-text, .scat .scat-link-label, .scat .scat-link .scat-count, .scat .scat-fresh-text, .scat .scat-hide-rail { display: none; }
 	.scat .scat-link { position: relative; }
+	.scat .scat-nav-label { display: none; }
 	.scat .scat-link.has-count::after { content: ""; position: absolute; top: 6px; right: 10px; width: 7px; height: 7px; border-radius: 50%; background: var(--sc-warn); }
 	.scat-views { flex-wrap: nowrap; overflow-x: auto; margin: 0 -16px; padding: 2px 16px; scrollbar-width: none; }
 	.scat-views::-webkit-scrollbar { display: none; }
