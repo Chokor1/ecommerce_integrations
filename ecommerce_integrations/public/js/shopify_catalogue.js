@@ -72,8 +72,69 @@ frappe.provide("shopify");
 					always: true,
 					tone: "warn",
 					actions: ["publish", "find_images", "get_publish"],
-					desc: __("In Shopify with stock, but customers can't see them (Draft, or Active without the online store). Filter by photo: publish the ones that have one, let the AI find photos for the rest."),
+					desc: __("In Shopify with stock, but customers can't see them (Draft, or Active without the online store). Filter by photo: publish the ones that have one, let the AI find photos for the rest, then review them under Photos to review."),
 					empty: __("Every product with stock is on the online store."),
+				},
+				{
+					key: "img_review",
+					label: __("Photos to review"),
+					always: true,
+					tone: "warn",
+					photos: true,
+					filters: ["brand", "item_group", "gender"],
+					actions: ["approve", "approve_ai", "reject", "ai_check"],
+					desc: __("Photos found for the products, waiting for someone to look at them. Approve the right ones; reject the rest with a reason."),
+					empty: __("No photo is waiting for review."),
+				},
+				{
+					key: "img_ready",
+					label: __("Approved photos"),
+					tone: "muted",
+					photos: true,
+					filters: ["brand", "item_group", "gender"],
+					actions: ["publish_images", "reject"],
+					desc: __("Approved photos. They are sent to Shopify every 15 minutes (or now with Publish photos), unless trial mode is on."),
+					empty: __("No approved photo is waiting to be published."),
+				},
+				{
+					key: "img_publishing",
+					label: __("Photos processing"),
+					tone: "muted",
+					photos: true,
+					filters: ["brand", "item_group", "gender"],
+					actions: [],
+					desc: __("Shopify was given the photo's address and is downloading it. This usually takes seconds."),
+					empty: __("Shopify is not processing any photo."),
+				},
+				{
+					key: "img_live",
+					label: __("Live photos"),
+					tone: "muted",
+					photos: true,
+					filters: ["brand", "item_group", "gender"],
+					actions: [],
+					desc: __("Photos Shopify has downloaded and shows on the product."),
+					empty: __("No photo was published yet."),
+				},
+				{
+					key: "img_failed",
+					label: __("Failed photos"),
+					tone: "bad",
+					photos: true,
+					filters: ["brand", "item_group", "gender"],
+					actions: ["retry", "reject"],
+					desc: __("Shopify refused the photo or couldn't download it after three tries. The reason is on each photo."),
+					empty: __("No photo failed."),
+				},
+				{
+					key: "img_rejected",
+					label: __("Rejected photos"),
+					tone: "muted",
+					photos: true,
+					filters: ["brand", "item_group", "gender"],
+					actions: [],
+					desc: __("Rejected by a person or by the checks, with the reason. A rejected photo is never proposed again for that product."),
+					empty: __("No photo was rejected."),
 				},
 			],
 		},
@@ -171,84 +232,6 @@ frappe.provide("shopify");
 			],
 		},
 		{
-			key: "photos",
-			group: "tools",
-			filters: ["brand", "item_group", "gender"],
-			more: [],
-			label: __("AI Studio"),
-			// sparkles: the desk icon set has none
-			svg: `<svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true">
-				<path d="M6.5 2.5l1.1 3.4 3.4 1.1-3.4 1.1-1.1 3.4-1.1-3.4L2 7l3.4-1.1z"/><path d="M12.2 10l.6 1.7 1.7.6-1.7.6-.6 1.7-.6-1.7-1.7-.6 1.7-.6z"/></svg>`,
-			views: [
-				{
-					key: "img_get",
-					label: __("Find photos"),
-					always: true,
-					tone: "muted",
-					actions: ["find_images", "get_publish"],
-					desc: __("Products of brands with an image server. Filter, select, then Find photos (look up and AI check, nothing published) or Find, check & publish."),
-					empty: __("No product of a brand with an image server."),
-				},
-				{
-					key: "img_review",
-					label: __("To review"),
-					always: true,
-					tone: "warn",
-					photos: true,
-					actions: ["approve", "approve_ai", "reject", "ai_check"],
-					desc: __("Photos found for the products, waiting for someone to look at them. Approve the right ones; reject the rest with a reason."),
-					empty: __("No photo is waiting for review."),
-				},
-				{
-					key: "img_ready",
-					label: __("Approved"),
-					always: true,
-					tone: "muted",
-					photos: true,
-					actions: ["publish_images", "reject"],
-					desc: __("Approved photos. They are sent to Shopify every 15 minutes (or now with Publish photos), unless trial mode is on."),
-					empty: __("No approved photo is waiting to be published."),
-				},
-				{
-					key: "img_publishing",
-					label: __("Shopify processing"),
-					tone: "muted",
-					photos: true,
-					actions: [],
-					desc: __("Shopify was given the photo's address and is downloading it. This usually takes seconds."),
-					empty: __("Shopify is not processing any photo."),
-				},
-				{
-					key: "img_live",
-					label: __("Live"),
-					always: true,
-					tone: "muted",
-					photos: true,
-					actions: [],
-					desc: __("Photos Shopify has downloaded and shows on the product."),
-					empty: __("No photo was published yet."),
-				},
-				{
-					key: "img_failed",
-					label: __("Failed"),
-					tone: "bad",
-					photos: true,
-					actions: ["retry", "reject"],
-					desc: __("Shopify refused the photo or couldn't download it after three tries. The reason is on each photo."),
-					empty: __("No photo failed."),
-				},
-				{
-					key: "img_rejected",
-					label: __("Rejected"),
-					tone: "muted",
-					photos: true,
-					actions: [],
-					desc: __("Rejected by a person or by the checks, with the reason. A rejected photo is never proposed again for that product."),
-					empty: __("No photo was rejected."),
-				},
-			],
-		},
-		{
 			key: "products",
 			group: "tools",
 			label: __("All products"),
@@ -276,7 +259,6 @@ frappe.provide("shopify");
 		takedown: ["live_no_stock", "disabled_live"],
 		prices: ["missing_price", "price_diff"],
 		data: ["needs_fix", "pending", "only_shopify"],
-		photos: ["img_review", "img_failed"],
 	};
 	// Filters of product lists: [key, label when not set, [[value, label]...]]
 	const FACETS = {
@@ -295,6 +277,7 @@ frappe.provide("shopify");
 		img_missing: ["all", { shopify: "yes", photo: "without" }],
 		not_published: ["all", { shopify: "unpublished" }],
 		no_stock: ["live_no_stock", {}],
+		img_get: ["to_publish", {}],
 	};
 	// drawn here: the desk icon set has no eye-off or archive box
 	const SVG = {
@@ -538,7 +521,7 @@ frappe.provide("shopify");
 				const section = SECTIONS.find((g) => g.key === key);
 				// back to the view last used in that section
 				const last = BUCKETS[me.views[key]] && BUCKETS[me.views[key]].section === key ? me.views[key] : null;
-				me.set_bucket(last || (key === "photos" ? "img_review" : section.views[0].key));
+				me.set_bucket(last || (key === "publish" && me.meta && !me.meta.can_manage ? "img_review" : section.views[0].key));
 			});
 			this.$main.on("click", ".scat-view", function () {
 				me.set_bucket($(this).attr("data-bucket"));
@@ -832,7 +815,7 @@ frappe.provide("shopify");
 		// ------------------------------------------------------------ render: sidebar
 		render_nav() {
 			const reviewer = this.meta && !this.meta.can_manage;
-			const lanes = SECTIONS.filter((g) => !reviewer || g.key === "photos");
+			const lanes = SECTIONS.filter((g) => !reviewer || g.key === "publish");
 			const html = Object.keys(GROUP_LABELS)
 				.map((group) => {
 					const items = lanes.filter((g) => g.group === group);
@@ -861,8 +844,10 @@ frappe.provide("shopify");
 		// lane badges: what is waiting in each, whatever filters are set
 		render_counts() {
 			const nav = this.nav || {};
+			const reviewer = this.meta && !this.meta.can_manage;
 			SECTIONS.forEach((g) => {
-				const keys = BADGE[g.key] || [];
+				// photo reviewers only handle photos: their badge counts those
+				const keys = reviewer && g.key === "publish" ? ["img_review", "img_failed"] : BADGE[g.key] || [];
 				const n = keys.reduce((sum, k) => sum + (nav[k] || 0), 0);
 				const parts = keys.filter((k) => nav[k]).map((k) => `${BUCKETS[k].label}: ${num(nav[k])}`);
 				const $link = this.$side.find(`.scat-link[data-section="${g.key}"]`);
@@ -925,7 +910,7 @@ frappe.provide("shopify");
 				notes.push(__("The Shopify integration is disabled in Shopify Setting: you can look, but nothing can be sent."));
 			}
 			const img = (this.meta && this.meta.images) || {};
-			if (this.meta && this.section === "photos") {
+			if (this.meta && this.section === "publish") {
 				if (!img.enabled) notes.push(__("Product photos are off. Turn on \"Product images\" in Shopify Setting to find, review and publish photos."));
 				else if (img.trial) notes.push(__("Trial mode: photos are found and reviewed, but never sent to Shopify. Turn trial mode off in Shopify Setting when the team is happy with the results."));
 				if (img.enabled && !img.ai) notes.push(__("AI check is off: add the OpenAI key in Shopify Setting. Until then a person reviews every photo."));
@@ -935,7 +920,7 @@ frappe.provide("shopify");
 				notes.push(__("Shopify's status and publication are not loaded yet. Use the refresh button at the bottom of the sidebar."));
 			}
 			let info = "";
-			if (this.meta && img.ai && img.enabled && ["photos", "publish"].includes(this.section)) {
+			if (this.meta && img.ai && img.enabled && this.section === "publish") {
 				const usd = (v) => "$" + (Number(v) || 0).toFixed(v && v < 1 ? 4 : 2);
 				info = `<div class="scat-notice is-info">${icon("review")}<span>${esc(__("AI check: {0} · {1} spent this month of {2} · {3}", [
 					img.ai_model, usd(img.ai_spent), img.ai_budget ? usd(img.ai_budget) : __("no limit"),
@@ -969,7 +954,6 @@ frappe.provide("shopify");
 				...FACETS,
 			};
 			// finding photos looks at enabled products unless told otherwise
-			if (this.bucket === "img_get") choices.state = [__("Enabled only"), [["disabled", __("Disabled only")]]];
 			const select = (key) => {
 				const [label, options] = choices[key];
 				if (!options.length) return "";
@@ -1180,7 +1164,7 @@ frappe.provide("shopify");
 			// only brands with an image server can get photos
 			const photos = img.enabled && (img.sources || []).includes(r.brand);
 			const out = [];
-			if (["img_get", "to_publish", "not_in_shopify"].includes(this.bucket) && photos && !r.img_active && !r.shopify_image) out.push(btn("find_images", __("Find photos")));
+			if (["to_publish", "not_in_shopify"].includes(this.bucket) && photos && !r.img_active && !r.shopify_image) out.push(btn("find_images", __("Find photos")));
 			if (this.bucket === "to_publish") out.push(btn("publish", __("Publish")));
 			if (["live_no_stock", "disabled_live"].includes(this.bucket)) out.push(btn("unpublish", __("Hide from store")), btn("archive", __("Archive")));
 			return out.join("");
