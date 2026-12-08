@@ -110,6 +110,27 @@ def ai_model(setting=None) -> str:
 	return cstr((setting or _setting()).get("image_ai_model")).strip() or "gpt-5.6-luna"
 
 
+def ai_min_show(setting=None) -> float:
+	"""Photos the AI scores below this match are rejected without a person."""
+	value = (setting or _setting()).get("image_ai_min_show")
+	return min(max(flt(value), 0), 100) / 100.0
+
+
+def match_score(verdict) -> float:
+	"""One number for how well a photo fits the product, 0 to 1. The AI gives a
+	verdict and how sure it is of it; "wrong product, 99% sure" is a 1% match."""
+	confidence = min(max(flt(verdict.get("confidence")), 0), 1)
+	if not verdict.get("shows_a_product") or verdict.get("same_product") == "no" or verdict.get("colour_matches") == "no":
+		score = 1 - confidence
+	elif verdict.get("same_product") == "unsure":
+		score = min(confidence, 0.5)
+	else:
+		score = confidence
+	if not verdict.get("good_quality", True):
+		score = min(score, 0.6)  # the right product, but not a photo to sell with
+	return round(score, 2)
+
+
 def ai_min_confidence(setting=None) -> float:
 	value = flt((setting or _setting()).get("image_ai_min_confidence")) or 85
 	return min(max(value, 50), 100) / 100.0
@@ -485,6 +506,19 @@ def reject(names, reason) -> int:
 	return done
 
 
+def restore(names) -> int:
+	"""Send rejected photos back to review (e.g. ones the AI turned down)."""
+	done = 0
+	for name in names:
+		rec = frappe.get_doc(IMAGE, name)
+		if rec.status != "Rejected":
+			continue
+		_set(rec, status="Checked", decided_by=None, decided_at=None, reject_reason=None)
+		log_event("restored", product=rec.product, image=rec.name)
+		done += 1
+	return done
+
+
 def retry(names) -> int:
 	done = 0
 	for name in names:
@@ -512,7 +546,6 @@ AI_PRICES = {
 	"gpt-5-mini": (0.25, 2.00),
 	"gpt-5-nano": (0.05, 0.40),
 }
-AI_SURE_REJECT = 0.8
 
 AI_INSTRUCTIONS = """You check product photos for an online shop before they are published.
 The photos were taken from the brand's official image server by the product's style and colour code,
@@ -686,34 +719,30 @@ def ai_check_product(product, names=None, setting=None, approve_sure=None) -> st
 		raise ImageFailed(_("The AI's answer couldn't be read"))
 
 	threshold = ai_min_confidence(setting)
+	minimum = ai_min_show(setting)
 	approved, rejected = 0, 0
 	results = {"match": 0, "unsure": 0, "mismatch": 0}
 	for index, rec in enumerate(sent, 1):
 		v = verdicts.get(index)
 		if not v:
 			continue
-		confidence = min(max(flt(v.get("confidence")), 0), 1)
-		sure_match = (
-			v["shows_a_product"] and v["same_product"] == "yes" and v["colour_matches"] != "no"
-			and v["good_quality"] and confidence >= threshold
-		)
-		sure_wrong = confidence >= AI_SURE_REJECT and (
-			not v["shows_a_product"] or v["same_product"] == "no" or v["colour_matches"] == "no"
-		)
-		v["result"] = "match" if sure_match else "mismatch" if sure_wrong else "unsure"
+		score = match_score(v)
+		v["match"] = score
+		v["result"] = "match" if score >= threshold else "mismatch" if score < max(minimum, 0.2) else "unsure"
 		results[v["result"]] += 1
-		_set(rec, ai_model=model, ai_confidence=confidence * 100, ai_cost=cost / len(sent),
+		_set(rec, ai_model=model, ai_confidence=score * 100, ai_cost=cost / len(sent),
 			ai_verdict=json.dumps(v, ensure_ascii=False))
-		if approve_sure and sure_match:
+		if approve_sure and v["result"] == "match":
 			_set(rec, status="Approved", decided_by="AI check", decided_at=now(), next_try_at=None)
 			log_event("approved", product=product, image=rec.name, actor_type="Rule",
-				details={"by": "AI check", "confidence": round(confidence, 2), "reason": v["reason"]})
+				details={"by": "AI check", "match": score, "reason": v["reason"]})
 			approved += 1
-		elif approve_sure and sure_wrong:
-			reason = _("AI: {0}").format(v["reason"])
+		elif score < minimum or (approve_sure and v["result"] == "mismatch"):
+			# below the minimum set in Shopify Setting: not worth a person's time
+			reason = _("AI match {0}%: {1}").format(round(score * 100), v["reason"])
 			_set(rec, status="Rejected", decided_by="AI check", decided_at=now(), reject_reason=reason[:140])
 			log_event("rejected", product=product, image=rec.name, actor_type="Rule",
-				details={"by": "AI check", "confidence": round(confidence, 2), "reason": reason})
+				details={"by": "AI check", "match": score, "reason": reason})
 			rejected += 1
 	log_event("ai_checked", product=product, cost=cost, details={
 		"model": model, "photos": len(sent), "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
@@ -998,6 +1027,39 @@ def _remove_media(rec) -> None:
 PUBLISH_JOB = "shopify.images.publish"
 FIND_JOB = "shopify.images.find"
 PUBLISH_BATCH = 200
+AI_JOB = "shopify.images.ai"
+AI_CATCH_UP_PRODUCTS = 100
+
+
+def _ai_pending(limit=AI_CATCH_UP_PRODUCTS) -> list:
+	"""Products with photos waiting for their AI score."""
+	return frappe.db.sql_list(
+		f"""select product from `{'tab' + IMAGE}` where status = 'Checked' and ai_model is null
+		group by product order by min(creation) limit {cint(limit)}"""
+	)
+
+
+def ai_catch_up() -> None:
+	"""Every 15 minutes: photos found while the AI couldn't run (no key yet,
+	budget used up, an outage) get their score, so none waits unscored."""
+	setting = frappe.get_doc(SETTING_DOCTYPE)
+	if not is_enabled(setting) or not ai_enabled(setting):
+		return
+	frappe.set_user("Administrator")
+	for product in _ai_pending():
+		try:
+			ai_check_product(product, setting=setting)
+		except NothingToDo:
+			pass
+		except ImageFailed as e:
+			log_event("ai_failed", product=product, details={"error": cstr(e)[:300]})
+		except AIStop as e:
+			# say it once in a while, not every 15 minutes
+			if not frappe.db.exists(EVENT, {"event": "ai_stopped", "at": [">", add_to_date(now_datetime(), hours=-6)]}):
+				log_event("ai_stopped", details={"reason": cstr(e)})
+			frappe.db.commit()
+			return
+		frappe.db.commit()
 
 
 def _enqueue(method, job_name) -> None:
@@ -1011,7 +1073,11 @@ def run_scheduled_publish() -> None:
 	"""Every 15 minutes (cron, default queue): if there is something to follow
 	or publish, hand it to the Shopify queue."""
 	setting = frappe.get_doc(SETTING_DOCTYPE)
-	if not is_enabled(setting) or not setting.is_enabled():
+	if not is_enabled(setting):
+		return
+	if ai_enabled(setting) and _ai_pending(limit=1):
+		_enqueue("ecommerce_integrations.shopify.images.ai_catch_up", AI_JOB)
+	if not setting.is_enabled():
 		return
 	if frappe.db.exists(IMAGE, {"status": "Publishing"}) or (
 		not trial_mode(setting) and _due_for_publishing(limit=1)

@@ -462,31 +462,57 @@ def _image_where(filters: dict, values: dict) -> str:
 	return " and ".join(conds) or "1 = 1"
 
 
+def _waiting_for_ai() -> bool:
+	"""With the AI on, photos without a score aren't shown for review: the
+	15-minute run scores them first."""
+	from ecommerce_integrations.shopify import images
+
+	return images.is_enabled() and images.ai_enabled()
+
+
+def _image_status_cond(bucket: str) -> str:
+	cond = "pi.status = %(status)s"
+	if bucket == "img_review" and _waiting_for_ai():
+		cond += " and pi.ai_model is not null"
+	return cond
+
+
 def _image_counts(filters: dict) -> dict:
 	values = {}
 	where = _image_where(filters, values)
-	by_status = dict(
-		frappe.db.sql(
-			f"""select pi.status, count(*) from `tab{IMAGE}` pi join tabItem it on it.name = pi.product
-			where {where} group by pi.status""",
-			values,
-		)
+	rows = frappe.db.sql(
+		f"""select pi.status, pi.ai_model is null, count(*) from `tab{IMAGE}` pi join tabItem it on it.name = pi.product
+		where {where} group by 1, 2""",
+		values,
 	)
-	return {key: cint(by_status.get(status)) for key, status in IMAGE_BUCKETS.items()}
+	by_status, unscored = {}, 0
+	for status, no_score, n in rows:
+		by_status[status] = by_status.get(status, 0) + cint(n)
+		if status == "Checked" and no_score:
+			unscored += cint(n)
+	counts = {key: cint(by_status.get(status)) for key, status in IMAGE_BUCKETS.items()}
+	if _waiting_for_ai():
+		counts["img_review"] -= unscored
+		counts["img_ai_pending"] = unscored
+	return counts
 
 
 def _image_rows(bucket, filters, start, page_length) -> list:
 	values = {"status": IMAGE_BUCKETS[bucket], "start": start}
-	where = _image_where(filters, values)
-	# newest decisions first where a decision was made; the review queue by product
-	order = "pi.product, pi.view_index" if bucket in ("img_review", "img_ready") else "pi.modified desc"
+	where = _image_where(filters, values) + " and " + _image_status_cond(bucket)
+	# photos of a product together (the page shows them as one group); the
+	# review queue by product, the others most recently changed product first
+	order = (
+		"pi.product, pi.view_index" if bucket in ("img_review", "img_ready")
+		else f"(select max(x.modified) from `tab{IMAGE}` x where x.product = pi.product and x.status = pi.status) desc, pi.product, pi.view_index"
+	)
 	return frappe.db.sql(
 		f"""select pi.name, pi.product, pi.item_name, pi.status, pi.view, pi.view_index, pi.source,
 			pi.width, pi.height, pi.thumb_url, pi.source_url, pi.check_result, pi.reject_reason,
 			pi.decided_by, pi.decided_at, pi.last_error, pi.attempts, pi.next_try_at, pi.live_at,
 			pi.shopify_product_id, pi.ai_verdict, pi.ai_confidence, pi.ai_model, it.brand
 		from `tab{IMAGE}` pi join tabItem it on it.name = pi.product
-		where pi.status = %(status)s and {where}
+		where {where}
 		order by {order} limit %(start)s, {cint(page_length)}""",
 		values,
 		as_dict=1,
@@ -583,6 +609,8 @@ def _images_state(setting) -> dict:
 		"ai_budget": flt(setting.get("image_ai_monthly_budget")),
 		"auto_approve": bool(cint(setting.get("image_auto_approve"))),
 		"publish_product": bool(cint(setting.get("image_publish_product"))),
+		"min_show": round(images.ai_min_show(setting) * 100),
+		"min_approve": round(images.ai_min_confidence(setting) * 100),
 		"nightly": bool(cint(setting.get("image_find_nightly"))),
 		"per_product": images.photos_per_product(setting),
 		"sources": frappe.get_all("Shopify Image Source", filters={"enabled": 1}, pluck="brand"),
@@ -1099,10 +1127,10 @@ def _resolve_images(names, bucket, filters) -> list:
 	if bucket not in IMAGE_BUCKETS:
 		frappe.throw(_("Choose the photos first."))
 	values = {"status": IMAGE_BUCKETS[bucket]}
-	where = _image_where(frappe.parse_json(filters) or {}, values)
+	where = _image_where(frappe.parse_json(filters) or {}, values) + " and " + _image_status_cond(bucket)
 	return frappe.db.sql_list(
 		f"""select pi.name from `tab{IMAGE}` pi join tabItem it on it.name = pi.product
-		where pi.status = %(status)s and {where} order by pi.product, pi.view_index limit {BULK_LIMIT}""",
+		where {where} order by pi.product, pi.view_index limit {BULK_LIMIT}""",
 		values,
 	)
 
@@ -1183,6 +1211,16 @@ def reject_images(reason=None, names=None, bucket=None, filters=None):
 	if not cstr(reason).strip():
 		frappe.throw(_("Say why the photo is rejected."))
 	return {"done": images.reject(_resolve_images(names, bucket, filters), reason)}
+
+
+@frappe.whitelist()
+def restore_images(names=None, bucket=None, filters=None):
+	"""Rejected photos back to review."""
+	from ecommerce_integrations.shopify import images
+
+	_check_access(VIEW_ROLES)
+	_require_images()
+	return {"done": images.restore(_resolve_images(names, bucket, filters))}
 
 
 @frappe.whitelist()

@@ -53,6 +53,7 @@
   "column_break_product_images_ai",
   "image_ai_monthly_budget",
   "image_auto_approve",
+  "image_ai_min_show",
   "image_ai_min_confidence",
   "product_images_auto_section",
   "image_find_nightly",
@@ -376,17 +377,24 @@
   },
   {
    "default": "0",
-   "description": "Sure AI matches are approved and clear mismatches rejected without a person. Off: the AI only gives its opinion and a person approves every photo in the Shopify Catalogue.",
+   "description": "Photos the AI scores at or above \"AI match to approve automatically\" are approved without a person. Off: a person approves every photo in the Shopify Catalogue (photos below the minimum match are rejected either way).",
    "fieldname": "image_auto_approve",
    "fieldtype": "Check",
    "label": "Approve sure matches automatically"
   },
   {
+   "default": "50",
+   "description": "Photos the AI scores below this are rejected without a person and kept under Rejected photos, where \"Back to review\" returns any of them. 0 shows every photo.",
+   "fieldname": "image_ai_min_show",
+   "fieldtype": "Percent",
+   "label": "Minimum AI match to show for review"
+  },
+  {
    "default": "85",
-   "description": "Below this, a photo the AI thinks matches still waits for a person.",
+   "description": "With \"Approve sure matches automatically\" on, photos the AI scores at this match or more are approved without a person.",
    "fieldname": "image_ai_min_confidence",
    "fieldtype": "Percent",
-   "label": "AI confidence needed to approve"
+   "label": "AI match to approve automatically"
   },
   {
    "collapsible": 0,
@@ -623,7 +631,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-08 12:00:00.000000",
+ "modified": "2026-12-08 15:30:00.000000",
  "modified_by": "Administrator",
  "module": "shopify",
  "name": "Shopify Setting",

@@ -567,3 +567,20 @@ body.scat-page .scat { --navbar-height: 0px; }
 .scat-ai { display: block; margin: 4px 0 1px; }
 .scat-ai .scat-pill { font-size: 11.5px; padding: 1px 8px; }
 .scat-selbar svg.icon { --icon-stroke: currentColor; stroke: currentColor; }
+
+/* photos grouped by product */
+.scat-pgroups { display: flex; flex-direction: column; gap: 12px; }
+.scat-pgroup { border: 1px solid var(--sc-line); border-radius: var(--sc-r); background: var(--sc-surface-2); padding: 10px 12px 12px; transition: border-color 0.15s, box-shadow 0.15s; }
+.scat-pgroup.is-selected { border-color: var(--sc-accent); box-shadow: 0 0 0 2px var(--sc-accent-ring); }
+.scat-pgroup-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; min-width: 0; }
+.scat-pgroup-head > .scat-check { flex: 0 0 auto; margin: 0; }
+.scat-pgroup-title { flex: 1; min-width: 0; }
+.scat-pgroup-title .scat-icard-prod { font-size: 13.5px; max-width: 100%; display: block; }
+.scat-pgroup-acts { display: flex; gap: 6px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+.scat-pgroup .scat-grid-cards { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+.scat-pgroup .scat-icard-acts .scat-btn { min-width: 0; padding: 0 8px; }
+.scat-icard-view { color: var(--sc-text-3); font-size: 12px; text-transform: capitalize; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 991px) {
+	.scat-pgroup-head { flex-wrap: wrap; }
+	.scat-pgroup-acts { flex-basis: 100%; justify-content: flex-start; }
+}
