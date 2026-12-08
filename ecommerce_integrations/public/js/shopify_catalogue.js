@@ -82,8 +82,8 @@ frappe.provide("shopify");
 					tone: "warn",
 					photos: true,
 					filters: ["brand", "item_group", "gender"],
-					actions: ["approve", "approve_ai", "reject"],
-					desc: __("Photos found for each product, with the AI's match. Approve the right ones (or every AI match at once); reject the rest with a reason."),
+					actions: ["approve", "reject"],
+					desc: __("Photos found for each product, with the AI's match. Approve the right ones (select all, then Approve); reject the rest with a reason."),
 					empty: __("No photo is waiting for review."),
 				},
 				{
@@ -135,6 +135,25 @@ frappe.provide("shopify");
 					actions: ["restore"],
 					desc: __("Rejected by a person, by the technical check, or by the AI (below the minimum match in Shopify Setting), with the reason. They are never proposed again unless sent back to review."),
 					empty: __("No photo was rejected."),
+				},
+			],
+		},
+		{
+			key: "ready",
+			group: "todo",
+			label: __("Ready to publish"),
+			icon: "tick",
+			filters: ["brand", "item_group", "gender"],
+			more: ["store", "sync"],
+			views: [
+				{
+					key: "ready_to_publish",
+					label: __("Ready to publish"),
+					always: true,
+					tone: "ok",
+					actions: ["publish"],
+					desc: __("In Shopify with stock, not on the online store yet, and nothing missing: a photo, a Shopify price for every variant, every variant with stock in Shopify, no data to fix, nothing waiting to sync. Publish puts them on the store."),
+					empty: __("No product is complete and waiting to be published. To publish shows what each product still misses."),
 				},
 			],
 		},
@@ -256,6 +275,7 @@ frappe.provide("shopify");
 	const BADGE = {
 		add: ["not_in_shopify", "partial"],
 		publish: ["to_publish"],
+		ready: ["ready_to_publish"],
 		takedown: ["live_no_stock", "disabled_live"],
 		prices: ["missing_price", "price_diff"],
 		data: ["needs_fix", "pending", "only_shopify"],
@@ -497,16 +517,18 @@ frappe.provide("shopify");
 					<header class="scat-head">
 						<div class="scat-head-text">
 							<h1 class="scat-title"></h1>
-							<p class="scat-desc"></p>
+							<button class="scat-desc" aria-expanded="false" title="${__("Show the whole description")}"></button>
 						</div>
 						<div class="scat-head-actions">
-							<button class="scat-btn scat-export">${icon("file")}${__("Export CSV")}</button>
-							<a class="scat-btn scat-admin" target="_blank" rel="noopener">${icon("arrow-up-right")}${__("Shopify admin")}</a>
+							<div class="scat-flags" role="status"></div>
+							<button class="scat-btn is-sm scat-export">${icon("file")}${__("Export CSV")}</button>
+							<a class="scat-btn is-sm scat-admin" target="_blank" rel="noopener">${icon("arrow-up-right")}${__("Shopify admin")}</a>
 						</div>
 					</header>
-					<div class="scat-notices"></div>
-					<div class="scat-views" role="group" aria-label="${__("Views")}"></div>
-					<div class="scat-tools"></div>
+					<div class="scat-controls">
+						<div class="scat-views" role="group" aria-label="${__("Views")}"></div>
+						<div class="scat-tools"></div>
+					</div>
 					<div class="scat-job-slot"></div>
 					<section class="scat-card">
 						<div class="scat-table-wrap"><table class="scat-table"><thead></thead><tbody></tbody></table><div class="scat-grid" hidden></div></div>
@@ -557,6 +579,11 @@ frappe.provide("shopify");
 					.attr({ title: on ? __("Exit full screen") : __("Full screen"), "aria-label": on ? __("Exit full screen") : __("Full screen") });
 			});
 			this.$main.on("click", ".scat-export", () => this.export_csv());
+			this.$main.on("click", ".scat-desc", (e) => {
+				const open = !$(e.currentTarget).hasClass("is-open");
+				$(e.currentTarget).toggleClass("is-open", open).attr("aria-expanded", open);
+			});
+			this.$main.on("click", ".scat-flag", (e) => frappe.msgprint({ message: esc($(e.currentTarget).attr("data-text")), title: $(e.currentTarget).attr("data-title") }));
 			// column sorting: a new column starts in its natural direction, a second click flips it
 			this.$main.on("click", ".scat-sort", (e) => {
 				const col = $(e.currentTarget).attr("data-sort");
@@ -877,7 +904,7 @@ frappe.provide("shopify");
 				const $link = this.$side.find(`.scat-link[data-section="${g.key}"]`);
 				const text = parts.length ? `${g.label} · ${parts.join(" · ")}` : g.label;
 				$link.toggleClass("has-count", !!n).attr({ title: text, "aria-label": text });
-				$link.find(".scat-count").text(n ? num(n) : "").attr("class", `scat-count ${g.key === "data" ? "is-bad" : "is-warn"}`);
+				$link.find(".scat-count").text(n ? num(n) : "").attr("class", `scat-count ${g.key === "data" ? "is-bad" : g.key === "ready" ? "is-ok" : "is-warn"}`);
 			});
 			this.render_views();
 		}
@@ -928,34 +955,36 @@ frappe.provide("shopify");
 			}
 		}
 
+		// page state as small tags in the title row; a click shows the whole text
 		render_notices() {
-			const notes = [];
+			const flags = [];
+			const add = (tone, title, text) => flags.push({ tone, title, text });
+			const usd = (v) => "$" + (Number(v) || 0).toFixed(v && v < 1 ? 4 : 2);
 			if (this.meta && !this.meta.enabled) {
-				notes.push(__("The Shopify integration is disabled in Shopify Setting: you can look, but nothing can be sent."));
+				add("warn", __("Shopify sync off"), __("The Shopify integration is disabled in Shopify Setting: you can look, but nothing can be sent."));
 			}
 			const img = (this.meta && this.meta.images) || {};
 			if (this.meta && this.section === "publish") {
-				if (!img.enabled) notes.push(__("Product photos are off. Turn on \"Product images\" in Shopify Setting to find, review and publish photos."));
-				else if (img.trial) notes.push(__("Trial mode: photos are found and reviewed, but never sent to Shopify. Turn trial mode off in Shopify Setting when the team is happy with the results."));
-				if (img.enabled && !img.ai) notes.push(__("AI check is off: add the OpenAI key in Shopify Setting. Until then a person reviews every photo."));
+				if (!img.enabled) add("warn", __("Photos off"), __("Product photos are off. Turn on \"Find and publish product images\" in Shopify Setting to find, review and publish photos."));
+				else if (img.trial) add("warn", __("Trial mode"), __("Trial mode: photos are found and reviewed, but never sent to Shopify. Turn trial mode off in Shopify Setting when the team is happy with the results."));
+				if (img.enabled && !img.ai) add("warn", __("AI off"), __("AI check is off: add the OpenAI key in Shopify Setting. Until then a person reviews every photo."));
 				const pending = (this.counts || {}).img_ai_pending;
-				if (pending) notes.push(__("{0} photos are waiting for their AI score. They are scored automatically within 15 minutes, then appear under Photos to review.", [num(pending)]));
-				if (img.ai && img.ai_budget && img.ai_spent >= img.ai_budget) notes.push(__("This month's AI budget is used up: photos wait for a person until next month or until the budget is raised."));
+				if (img.ai && img.auto_approve) add("ok", __("Auto publish ≥ {0}%", [img.min_approve]), __("Photos the AI scores at {0}% or more are approved and published without a person (not in trial mode).", [img.min_approve]));
+				if (pending) add("muted", __("{0} waiting for AI", [num(pending)]), __("{0} photos are waiting for their AI score. They are scored automatically within 15 minutes, then appear under Photos to review.", [num(pending)]));
+				if (img.ai && img.ai_budget && img.ai_spent >= img.ai_budget) add("bad", __("AI budget used up"), __("This month's AI budget is used up: photos wait for a person until next month or until the budget is raised."));
+				else if (img.ai && img.enabled) {
+					const shown = img.min_show ? " · " + __("below {0}% match is rejected", [img.min_show]) : "";
+					add("ok", __("AI {0} of {1}", [usd(img.ai_spent), img.ai_budget ? usd(img.ai_budget) : "∞"]), __("AI check: {0} · {1} spent this month of {2} · {3}", [
+						img.ai_model, usd(img.ai_spent), img.ai_budget ? usd(img.ai_budget) : __("no limit"),
+						img.auto_approve ? __("matches of {0}% or more are approved and published automatically", [img.min_approve]) : __("a person approves every photo"),
+					]) + shown);
+				}
 			}
 			if (this.snapshot && !this.snapshot.refreshed_at && !this.snapshot.refreshing) {
-				notes.push(__("Shopify's status and publication are not loaded yet. Use the refresh button at the bottom of the sidebar."));
+				add("warn", __("Shopify data not loaded"), __("Shopify's status and publication are not loaded yet. Use the refresh button at the bottom of the sidebar."));
 			}
-			let info = "";
-			if (this.meta && img.ai && img.enabled && this.section === "publish") {
-				const usd = (v) => "$" + (Number(v) || 0).toFixed(v && v < 1 ? 4 : 2);
-				const shown = img.min_show ? " · " + __("below {0}% match is rejected", [img.min_show]) : "";
-				info = `<div class="scat-notice is-info">${icon("review")}<span>${esc(__("AI check: {0} · {1} spent this month of {2} · {3}", [
-					img.ai_model, usd(img.ai_spent), img.ai_budget ? usd(img.ai_budget) : __("no limit"),
-					img.auto_approve ? __("matches of {0}% or more are approved automatically", [img.min_approve]) : __("a person approves every photo"),
-				]) + shown)}</span></div>`;
-			}
-			this.$main.find(".scat-notices").html(
-				notes.map((n) => `<div class="scat-notice">${icon("solid-warning")}<span>${esc(n)}</span></div>`).join("") + info
+			this.$main.find(".scat-flags").html(
+				flags.map((f) => `<button class="scat-flag is-${f.tone}" data-title="${esc(f.title)}" data-text="${esc(f.text)}" title="${esc(f.text)}">${esc(f.title)}</button>`).join("")
 			);
 		}
 
@@ -964,7 +993,7 @@ frappe.provide("shopify");
 			const b = BUCKETS[this.bucket];
 			this.$main.find(".scat-title").text(b.label);
 			this.$main.find(".scat-export").toggle(!is_photos(this.bucket) && !!(this.meta ? this.meta.can_manage : true));
-			this.$main.find(".scat-desc").text(b.desc);
+			this.$main.find(".scat-desc").text(b.desc).attr("title", b.desc).removeClass("is-open").attr("aria-expanded", "false");
 			document.title = `${b.label} · ${__("Shopify Catalogue")}`;
 		}
 
@@ -1148,6 +1177,7 @@ frappe.provide("shopify");
 			if (r.pending) pills.push(`<span class="scat-pill is-bad">${__("Waiting to sync")}</span>`);
 			if (r.disabled) pills.push(`<span class="scat-pill is-bad">${__("Disabled here")}</span>`);
 			if (r.needs_fix) pills.push(`<span class="scat-pill is-bad">${__("Needs data fix")}</span>`);
+			if (this.bucket === "to_publish" && this.is_ready(r)) pills.push(`<span class="scat-pill is-ok" title="${__("Nothing missing: it is also under Ready to publish")}">${__("Ready")}</span>`);
 			if (r.shopify_sync === 0) pills.push(`<span class="scat-pill is-off" title="${__("Sync to Shopify is off for this item")}">${__("Sync off")}</span>`);
 			if (r.img_waiting) pills.push(`<span class="scat-pill is-warn">${__("{0} photos to review", [num(r.img_waiting)])}</span>`);
 			else if (r.img_active) pills.push(`<span class="scat-pill is-ok">${__("{0} photos", [num(r.img_active)])}</span>`);
@@ -1197,6 +1227,12 @@ frappe.provide("shopify");
 				</td></tr>`;
 		}
 
+		// same rule as the Ready to publish section
+		is_ready(r) {
+			return !!r.product_id && !r.disabled && r.stock > 0 && (r.shopify_status !== "active" || !r.published)
+				&& !!(r.shopify_image || r.img_live) && !r.unpriced && r.max_rate > 0 && !r.unlinked_in_stock && !r.needs_fix && !r.pending;
+		}
+
 		// a lane's own one-click actions on a row
 		row_actions(r) {
 			const btn = (kind, title) => `<button class="scat-btn is-sm is-icon scat-row-act" data-action="${kind}" title="${esc(title)}" aria-label="${esc(title)}">${icon_of(ACTIONS[kind])}</button>`;
@@ -1205,7 +1241,7 @@ frappe.provide("shopify");
 			const photos = img.enabled && (img.sources || []).includes(r.brand);
 			const out = [];
 			if (["to_publish", "not_in_shopify"].includes(this.bucket) && photos && !r.img_active && !r.shopify_image) out.push(btn("find_images", __("Find photos")));
-			if (this.bucket === "to_publish") out.push(btn("publish", __("Publish")));
+			if (["to_publish", "ready_to_publish"].includes(this.bucket)) out.push(btn("publish", __("Publish")));
 			if (["live_no_stock", "disabled_live"].includes(this.bucket)) out.push(btn("unpublish", __("Hide from store")), btn("archive", __("Archive")));
 			return out.join("");
 		}
@@ -1246,8 +1282,7 @@ frappe.provide("shopify");
 			}
 			const can_select = this.photo_actions().length > 0;
 			$grid.html(`
-				${can_select ? `<div class="scat-grid-head"><label class="scat-toggle"><input type="checkbox" class="scat-check scat-grid-all">${__("Select all shown")}</label>
-					<span class="scat-muted">${__("Click a photo to select it; the product name opens the product.")}</span></div>` : ""}
+				${can_select ? `<div class="scat-grid-head"><label class="scat-toggle" title="${__("Click a photo to select it; the product name opens the product.")}"><input type="checkbox" class="scat-check scat-grid-all">${__("Select all shown")}</label></div>` : ""}
 				<div class="scat-pgroups">${this.photo_groups(this.rows).map((g) => this.group_html(g)).join("")}</div>`);
 			this.sync_head_check();
 		}

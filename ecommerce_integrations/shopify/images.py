@@ -1039,13 +1039,40 @@ def _ai_pending(limit=AI_CATCH_UP_PRODUCTS) -> list:
 	)
 
 
+def _waiting_matches(setting, limit=500) -> list:
+	"""Scored photos waiting for review that reach the automatic approval match."""
+	if not cint(setting.get("image_auto_approve")):
+		return []
+	return frappe.db.sql_list(
+		f"""select name from `{'tab' + IMAGE}` where status = 'Checked' and ai_model is not null
+		and ai_confidence >= %s and ai_verdict like %s order by product, view_index limit {cint(limit)}""",
+		(ai_min_confidence(setting) * 100, '%"result": "match"%'),
+	)
+
+
+def approve_waiting_matches(setting) -> int:
+	"""With "Approve and publish photos automatically" on, photos that were
+	already waiting reach the same decision as new ones."""
+	done = 0
+	for name in _waiting_matches(setting):
+		rec = frappe.get_doc(IMAGE, name)
+		_set(rec, status="Approved", decided_by="AI check", decided_at=now(), next_try_at=None)
+		log_event("approved", product=rec.product, image=rec.name, actor_type="Rule",
+			details={"by": "AI check", "match": flt(rec.ai_confidence) / 100})
+		done += 1
+	frappe.db.commit()
+	return done
+
+
 def ai_catch_up() -> None:
 	"""Every 15 minutes: photos found while the AI couldn't run (no key yet,
-	budget used up, an outage) get their score, so none waits unscored."""
+	budget used up, an outage) get their score, so none waits unscored; with
+	automatic approval on, waiting photos that reach its match are approved."""
 	setting = frappe.get_doc(SETTING_DOCTYPE)
 	if not is_enabled(setting) or not ai_enabled(setting):
 		return
 	frappe.set_user("Administrator")
+	approve_waiting_matches(setting)
 	for product in _ai_pending():
 		try:
 			ai_check_product(product, setting=setting)
@@ -1075,7 +1102,7 @@ def run_scheduled_publish() -> None:
 	setting = frappe.get_doc(SETTING_DOCTYPE)
 	if not is_enabled(setting):
 		return
-	if ai_enabled(setting) and _ai_pending(limit=1):
+	if ai_enabled(setting) and (_ai_pending(limit=1) or _waiting_matches(setting, limit=1)):
 		_enqueue("ecommerce_integrations.shopify.images.ai_catch_up", AI_JOB)
 	if not setting.is_enabled():
 		return

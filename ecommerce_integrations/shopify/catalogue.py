@@ -62,6 +62,11 @@ BUCKETS = {
 	# in stock and in Shopify, but customers can't see it
 	"to_publish": "p.product_id is not null and p.disabled = 0 and p.stock > 0 and p.shopify_status is not null"
 	" and (p.shopify_status <> 'active' or p.published = 0)",
+	# not on the store yet, and nothing is missing: publish it
+	"ready_to_publish": "p.product_id is not null and p.disabled = 0 and p.stock > 0 and p.shopify_status is not null"
+	" and (p.shopify_status <> 'active' or p.published = 0)"
+	" and (ifnull(p.shopify_image, '') <> '' or p.img_live > 0)"
+	" and p.unpriced = 0 and p.max_rate > 0 and p.unlinked_in_stock = 0 and p.needs_fix = 0 and p.pending = 0",
 	# customers see it, but there is nothing to sell
 	"live_no_stock": "p.product_id is not null and p.stock <= 0 and p.shopify_status = 'active' and p.published = 1",
 	"needs_fix": "p.needs_fix = 1",
@@ -217,7 +222,7 @@ def _product_sql() -> str:
 				if(lk.name is not null and json_value(sp.variant_prices, concat('$."', lk.variant_id, '"')) is not null and abs(json_value(sp.variant_prices, concat('$."', lk.variant_id, '"')) - {rate_i}) >= 1, 1, 0)) as price_diffs,
 			if(i.name in %(needs_fix)s, 1, 0) as needs_fix,
 			ifnull(rt.pending, 0) as pending,
-			ifnull(im.active, 0) as img_active, ifnull(im.waiting, 0) as img_waiting
+			ifnull(im.active, 0) as img_active, ifnull(im.waiting, 0) as img_waiting, ifnull(im.live, 0) as img_live
 		from tabItem i
 		left join (
 			select if(ifnull(it.variant_of, '') = '', it.name, it.variant_of) as product,
@@ -261,7 +266,7 @@ def _product_sql() -> str:
 		) rt on rt.product = i.name
 		left join (
 			select product, sum(status in ('Checked', 'Approved', 'Publishing', 'Live')) as active,
-				sum(status = 'Checked') as waiting
+				sum(status = 'Checked') as waiting, sum(status = 'Live') as live
 			from `tab{IMAGE}` group by product
 		) im on im.product = i.name
 		where ifnull(i.variant_of, '') = ''

@@ -159,6 +159,8 @@ body.scat-page .scat { --navbar-height: 0px; }
 .scat-link .scat-count:empty { display: none; }
 .scat-link .scat-count.is-warn { background: var(--sc-warn-soft); color: var(--sc-warn); }
 .scat-link .scat-count.is-bad { background: var(--sc-bad-soft); color: var(--sc-bad); }
+.scat-link .scat-count.is-ok { background: var(--sc-ok-soft); color: var(--sc-ok); }
+.scat.is-rail .scat-link[data-section=ready].has-count::after { background: var(--sc-ok); }
 .scat-nav-group { display: flex; flex-direction: column; gap: 1px; }
 .scat-nav-group + .scat-nav-group { margin-top: 14px; }
 .scat-nav-label { padding: 2px 8px 6px; color: var(--sc-text-3); font-size: 11.5px; font-weight: 600; }
@@ -199,19 +201,35 @@ body.scat-page .scat { --navbar-height: 0px; }
 	min-width: 0;
 	height: calc(100vh - var(--navbar-height, 48px));
 	overflow-y: auto;
-	padding: 20px 24px 12px;
+	padding: 16px 24px 12px;
 	display: flex;
 	flex-direction: column;
-	gap: 14px;
+	gap: 10px;
 	transition: padding-bottom 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .scat-main > * { flex-shrink: 0; }
 .scat.has-selection .scat-main { padding-bottom: 76px; } /* room for the floating selection bar */
-.scat-head { display: flex; align-items: flex-start; gap: 16px; }
-.scat-head-text { flex: 1; min-width: 0; }
-.scat-title { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.015em; line-height: 1.25; color: var(--sc-text); }
-.scat-desc { margin: 4px 0 0; color: var(--sc-text-3); max-width: 72ch; line-height: 1.45; }
-.scat-head-actions { display: flex; gap: 8px; flex-shrink: 0; padding-top: 2px; }
+.scat-head { display: flex; align-items: center; gap: 16px; }
+.scat-head-text { flex: 1; min-width: 0; max-width: 100%; }
+.scat-title { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -0.015em; line-height: 1.25; color: var(--sc-text); }
+.scat-desc { all: unset; display: block; box-sizing: border-box; width: 100%; margin-top: 2px; max-width: 72ch; color: var(--sc-text-3); line-height: 1.45; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scat-desc.is-open { white-space: normal; }
+.scat-desc:hover { color: var(--sc-text-2); }
+.scat-desc:focus-visible { box-shadow: 0 0 0 3px var(--sc-accent-ring); border-radius: 4px; }
+.scat-head-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+.scat-flags { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.scat-flags:empty { display: none; }
+.scat-flag { all: unset; display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.scat-flag::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.scat-flag:focus-visible { box-shadow: 0 0 0 3px var(--sc-accent-ring); }
+.scat-flag.is-warn { background: var(--sc-warn-soft); color: var(--sc-warn); }
+.scat-flag.is-bad { background: var(--sc-bad-soft); color: var(--sc-bad); }
+.scat-flag.is-ok { background: var(--sc-accent-soft); color: var(--sc-accent-strong); }
+.scat-flag.is-muted { background: var(--sc-surface-3); color: var(--sc-text-2); }
+[data-theme="dark"] .scat-flag.is-ok { color: var(--sc-accent); }
+.scat-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.scat-controls .scat-views:not([hidden]) { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.scat-controls .scat-tools { flex: 1 1 420px; }
 
 .scat-btn {
 	display: inline-flex;
@@ -292,7 +310,8 @@ body.scat-page .scat { --navbar-height: 0px; }
 .scat-clear:hover { text-decoration: underline; text-underline-offset: 3px; }
 
 /* job strip */
-.scat-job { background: var(--sc-surface); border: 1px solid var(--sc-line); border-radius: var(--sc-r); padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--sc-shadow); }
+.scat-job { background: var(--sc-surface); border: 1px solid var(--sc-line); border-radius: var(--sc-r); padding: 6px 8px 6px 12px; display: flex; flex-direction: column; gap: 6px; box-shadow: var(--sc-shadow); }
+.scat-job.is-done .scat-job-bar { display: none; }
 .scat-job-row { display: flex; align-items: center; gap: 12px; }
 .scat-job-text { flex: 1; min-width: 0; color: var(--sc-text-2); }
 .scat-job-text b { color: var(--sc-text); font-weight: 600; }
@@ -460,10 +479,13 @@ body.scat-page .scat { --navbar-height: 0px; }
 	.scat .scat-link { position: relative; }
 	.scat .scat-nav-label { display: none; }
 	.scat .scat-link.has-count::after { content: ""; position: absolute; top: 6px; right: 10px; width: 7px; height: 7px; border-radius: 50%; background: var(--sc-warn); }
+	.scat-controls .scat-views:not([hidden]) { flex: 1 1 100%; }
 	.scat-views { flex-wrap: nowrap; overflow-x: auto; margin: 0 -16px; padding: 2px 16px; scrollbar-width: none; }
 	.scat-views::-webkit-scrollbar { display: none; }
 	.scat-main { padding: 16px 16px 12px; }
-	.scat-head { flex-direction: column; }
+	.scat-head { flex-direction: column; align-items: stretch; }
+	.scat-head-actions, .scat-flags { justify-content: flex-start; }
+	.scat-selbar { flex-wrap: wrap; justify-content: center; }
 }
 @media (prefers-reduced-motion: reduce) {
 	.scat, .scat * { transition: none !important; animation: none !important; }
@@ -528,8 +550,8 @@ body.scat-page .scat { --navbar-height: 0px; }
 
 /* ---- Product photos: review grid, drawer strip, history ---- */
 .scat-grid { padding: 12px; }
-.scat-grid-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
-.scat-grid-head .scat-toggle { height: 30px; }
+.scat-grid-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.scat-grid-head .scat-toggle { height: 28px; }
 .scat-grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 12px; }
 .scat-icard { position: relative; display: flex; flex-direction: column; border: 1px solid var(--sc-line); border-radius: var(--sc-r); background: var(--sc-surface); overflow: hidden; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
 .scat-icard:hover { border-color: var(--sc-line-2); box-shadow: var(--sc-shadow); }
