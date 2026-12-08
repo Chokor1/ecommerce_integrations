@@ -110,6 +110,17 @@ class ShopifySetting(SettingController):
 		}
 
 
+ITEM_SYNC_CUSTOM_FIELD = dict(
+	fieldname="shopify_sync",
+	label="Sync to Shopify",
+	fieldtype="Check",
+	default="1",
+	insert_after="shopify_selling_rate",
+	description="Off: this item is never created in Shopify, and is left out of the Shopify Catalogue's lists. "
+	"For a template, it applies to all its variants. An item already in Shopify stays in step (stock, price, status).",
+)
+
+
 def setup_custom_fields():
 	custom_fields = {
 		"Item": [
@@ -118,7 +129,8 @@ def setup_custom_fields():
 				label="Shopify Selling Rate",
 				fieldtype="Currency",
 				insert_after="standard_rate",
-			)
+			),
+			ITEM_SYNC_CUSTOM_FIELD,
 		],
 		"Customer": [
 			dict(

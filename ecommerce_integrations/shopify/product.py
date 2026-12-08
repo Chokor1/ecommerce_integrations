@@ -429,6 +429,19 @@ def _mark_stock_for_resync(item_code: str) -> None:
 	)
 
 
+def sync_enabled(item) -> bool:
+	"""Item's "Sync to Shopify" check (a variant follows its template). Sites
+	without the field sync everything, as before."""
+	from ecommerce_integrations.shopify.constants import ITEM_SYNC_FIELD
+
+	if not frappe.db.has_column("Item", ITEM_SYNC_FIELD):
+		return True
+	if isinstance(item, str):
+		item = frappe.db.get_value("Item", item, ["name", "variant_of"], as_dict=1) or frappe._dict(name=item)
+	value = frappe.db.get_value("Item", item.get("variant_of") or item.get("name"), ITEM_SYNC_FIELD)
+	return value is None or bool(cint(value))
+
+
 def _is_linked(item_code: str) -> bool:
 	return bool(
 		frappe.db.exists("Ecommerce Item", {"erpnext_item_code": item_code, "integration": MODULE_NAME})
@@ -448,6 +461,10 @@ def _upload_erpnext_item(doc, sync_collections=True, push_stock=False):
 	setting = frappe.get_doc(SETTING_DOCTYPE)
 
 	if not setting.is_enabled() or not setting.upload_erpnext_items:
+		return False
+
+	# "Sync to Shopify" off: never created there; one already there stays in step
+	if not sync_enabled(item) and not _is_linked(item.variant_of or item.name):
 		return False
 
 	if item.has_variants:
@@ -780,6 +797,13 @@ def retry_item_upload(payload, request_id=None):
 	if not frappe.db.exists("Item", item_code):
 		if log:
 			log.db_set({"status": "Invalid", "message": _("Item {0} no longer exists.").format(item_code)})
+		frappe.db.commit()
+		return True
+
+	item = frappe.db.get_value("Item", item_code, ["name", "variant_of"], as_dict=1)
+	if not sync_enabled(item) and not _is_linked(item.variant_of or item.name):
+		if log:
+			log.db_set({"status": "Invalid", "message": _("Sync to Shopify is off for this item."), "traceback": ""})
 		frappe.db.commit()
 		return True
 

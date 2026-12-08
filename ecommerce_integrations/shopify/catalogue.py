@@ -21,6 +21,7 @@ from shopify.resources import Product, Variant
 from ecommerce_integrations.shopify.connection import temp_shopify_session
 from ecommerce_integrations.shopify.constants import (
 	ITEM_SELLING_RATE_FIELD,
+	ITEM_SYNC_FIELD,
 	MODULE_NAME,
 	SETTING_DOCTYPE,
 )
@@ -194,6 +195,7 @@ def _product_sql() -> str:
 	rate_i = f"ifnull(i.`{rate}`, 0)" if rate else "0"
 	rate_v = f"ifnull(v.`{rate}`, 0)" if rate else "0"
 	gender = "i.gender" if frappe.db.has_column("Item", "gender") else "null"
+	sync = f"ifnull(i.`{ITEM_SYNC_FIELD}`, 1)" if frappe.db.has_column("Item", ITEM_SYNC_FIELD) else "1"
 
 	return f"""
 		select i.name as item_code, i.item_name, i.brand, i.item_group, {gender} as gender,
@@ -208,6 +210,7 @@ def _product_sql() -> str:
 			if(i.has_variants, vs.min_rate, nullif({rate_i}, 0)) as min_rate,
 			if(i.has_variants, vs.max_rate, nullif({rate_i}, 0)) as max_rate,
 			lk.integration_item_code as product_id,
+			{sync} as shopify_sync,
 			sp.status as shopify_status, ifnull(sp.published, 0) as published,
 			sp.image as shopify_image, sp.title as shopify_title, sp.tags as shopify_tags,
 			if(i.has_variants, ifnull(vs.price_diffs, 0),
@@ -343,6 +346,12 @@ def _context(filters: dict):
 		)
 	if cint(filters.get("has_price")):
 		conds.append("p.max_rate > 0")
+	# "Sync to Shopify": items switched off are left out unless asked for
+	sync = filters.get("sync")
+	if sync == "off":
+		conds.append("p.shopify_sync = 0")
+	elif sync != "all":
+		conds.append("p.shopify_sync = 1")
 	for key, choices in FACETS.items():
 		if filters.get(key) in choices:
 			conds.append(f"({choices[filters[key]]})")
@@ -1039,6 +1048,39 @@ def publish(product_ids=None, bucket=None, filters=None):
 
 
 @frappe.whitelist()
+def set_shopify_sync(item_codes=None, bucket=None, filters=None, value=0):
+	"""Switch "Sync to Shopify" for products (and their variants) without saving
+	them one by one: no Shopify call, no hooks. Switching off also closes their
+	waiting retries."""
+	_check_access()
+	if not frappe.db.has_column("Item", ITEM_SYNC_FIELD):
+		frappe.throw(_("Open Shopify Setting and save it once to add the \"Sync to Shopify\" field to items."))
+	value = 1 if cint(value) else 0
+	items = _resolve_targets(item_codes, bucket, filters)
+	if not items:
+		frappe.throw(_("Nothing to do: no products match."))
+	done = 0
+	for i in range(0, len(items), 500):
+		chunk = tuple(items[i : i + 500])
+		done += frappe.db.sql(
+			f"select count(*) from tabItem where name in %(c)s and ifnull(`{ITEM_SYNC_FIELD}`, 1) <> %(v)s", {"c": chunk, "v": value}
+		)[0][0]
+		frappe.db.sql(
+			f"update tabItem set `{ITEM_SYNC_FIELD}` = %(v)s where name in %(c)s or variant_of in %(c)s", {"c": chunk, "v": value}
+		)
+		if not value:
+			frappe.db.sql(
+				"""update `tabEcommerce Integration Log` set status = 'Invalid', message = %(m)s
+				where method = %(method)s and status = 'Error'
+				and json_unquote(json_extract(request_data, '$.item_code')) in
+					(select name from tabItem where name in %(c)s or variant_of in %(c)s)""",
+				{"c": chunk, "m": _("Sync to Shopify is off for this item."), "method": RETRY_METHOD},
+			)
+	frappe.cache().delete_value(NAV_KEY)
+	return {"done": cint(done), "total": len(items)}
+
+
+@frappe.whitelist()
 def unpublish(product_ids=None, bucket=None, filters=None):
 	"""Hide products from the online store; they stay in Shopify, Active."""
 	_check_access()
@@ -1447,6 +1489,8 @@ def _send_product(item_code: str) -> str:
 	doc = frappe.get_doc("Item", item_code)
 	if doc.disabled:
 		raise SkipProduct(_("Disabled in ERPNext"))
+	if not sp.sync_enabled(doc) and not sp._is_linked(doc.name):
+		raise SkipProduct(_("Sync to Shopify is off for this item"))
 	if pricing.is_enabled():
 		# never send a stale price: bring the variants to today's price-list price
 		pricing.apply_prices(pricing.sellable_items([item_code]))

@@ -36,7 +36,7 @@ frappe.provide("shopify");
 			group: "todo",
 			label: __("To add"),
 			icon: "upload",
-			filters: ["brand", "item_group", "price"],
+			filters: ["brand", "item_group", "price", "sync"],
 			more: ["gender", "store", "photo"],
 			views: [
 				{
@@ -44,7 +44,7 @@ frappe.provide("shopify");
 					label: __("In stock, not in Shopify"),
 					always: true,
 					tone: "warn",
-					actions: ["send", "find_images", "prices"],
+					actions: ["send", "find_images", "prices", "sync_off", "sync_on"],
 					desc: __("Products with stock in the Shopify stores that are not in Shopify yet. Send creates them in Shopify, not yet on the online store."),
 					empty: __("Every product with stock in the Shopify stores is in Shopify."),
 				},
@@ -64,7 +64,7 @@ frappe.provide("shopify");
 			label: __("To publish"),
 			icon: "view",
 			filters: ["photo", "brand", "item_group"],
-			more: ["gender", "store", "price"],
+			more: ["gender", "store", "price", "sync"],
 			views: [
 				{
 					key: "to_publish",
@@ -144,7 +144,7 @@ frappe.provide("shopify");
 			label: __("To take down"),
 			icon: "restriction",
 			filters: ["brand", "item_group"],
-			more: ["gender", "store"],
+			more: ["gender", "store", "sync"],
 			views: [
 				{
 					key: "live_no_stock",
@@ -171,14 +171,14 @@ frappe.provide("shopify");
 			label: __("Prices"),
 			icon: "money-coins-1",
 			filters: ["stock", "shopify", "brand"],
-			more: ["item_group", "gender", "store"],
+			more: ["item_group", "gender", "store", "sync"],
 			views: [
 				{
 					key: "missing_price",
 					label: __("No Shopify price"),
 					always: true,
 					tone: "bad",
-					actions: ["prices"],
+					actions: ["prices", "sync_off", "sync_on"],
 					desc: __("Variants without a Shopify price are never sent, so they can't go live at 0. Add the price to the price list, or use Update prices if it is already there."),
 					empty: __("Every product in stock or in Shopify has a Shopify price."),
 				},
@@ -199,14 +199,14 @@ frappe.provide("shopify");
 			label: __("Data & sync"),
 			icon: "refresh",
 			filters: ["stock", "brand", "item_group"],
-			more: [],
+			more: ["sync"],
 			views: [
 				{
 					key: "needs_fix",
 					label: __("Data to fix"),
 					always: true,
 					tone: "bad",
-					actions: [],
+					actions: ["sync_off", "sync_on"],
 					desc: __("Variants missing a Color, Size or other attribute value, or two variants with the same values. They can't go to Shopify until the item is fixed in ISOFT ERP; open the product to see which."),
 					empty: __("Every variant has all its attribute values, and no two are the same."),
 				},
@@ -215,7 +215,7 @@ frappe.provide("shopify");
 					label: __("Waiting to sync"),
 					always: true,
 					tone: "bad",
-					actions: [],
+					actions: ["sync_off", "sync_on"],
 					desc: __("Saves that could not reach Shopify. They are retried every 30 minutes."),
 					empty: __("Nothing is waiting: every change has reached Shopify."),
 				},
@@ -237,14 +237,14 @@ frappe.provide("shopify");
 			label: __("All products"),
 			icon: "list",
 			filters: ["shopify", "stock", "photo", "brand"],
-			more: ["price", "item_group", "gender", "store", "state"],
+			more: ["price", "item_group", "gender", "store", "state", "sync"],
 			views: [
 				{
 					key: "all",
 					label: __("All products"),
 					always: true,
 					tone: "muted",
-					actions: ["send", "publish", "unpublish", "archive", "prices", "find_images"],
+					actions: ["send", "publish", "unpublish", "archive", "prices", "find_images", "sync_off", "sync_on"],
 					desc: __("Every template and simple item in ISOFT ERP with its Shopify side. Combine the filters to find any group of products."),
 					empty: __("No products here."),
 				},
@@ -291,6 +291,8 @@ frappe.provide("shopify");
 		publish: { label: __("Publish"), icon: "view", method: "publish", key: "product_id" },
 		unpublish: { label: __("Hide from store"), svg: "unpublish", method: "unpublish", key: "product_id" },
 		archive: { label: __("Archive"), svg: "archive", method: "archive", key: "product_id" },
+		sync_off: { label: __("Don't sync to Shopify"), icon: "restriction", method: "set_shopify_sync", key: "item_code", now: true, value: 0 },
+		sync_on: { label: __("Sync to Shopify"), icon: "refresh", method: "set_shopify_sync", key: "item_code", now: true, value: 1 },
 		import: { label: __("Import"), icon: "arrow-down-left", method: "import_from_shopify", key: "product_id" },
 		prices: { label: __("Update prices"), icon: "money-coins-1", method: "update_prices", key: "item_code" },
 		find_images: { label: __("Find photos"), icon: "search", method: "find_images", key: "item_code", photos: true },
@@ -976,6 +978,8 @@ frappe.provide("shopify");
 				item_group: [__("Any group"), this.meta.item_groups.map((v) => [v, v])],
 				gender: [__("Any gender"), this.meta.genders.map((v) => [v, v])],
 				store: [__("All Shopify stores"), this.meta.stores.map((s) => [s.warehouse, s.name])],
+				// empty = the default: only items with "Sync to Shopify" on
+				sync: [__("Sync to Shopify: on"), [["off", __("Sync to Shopify: off")], ["all", __("Sync on and off")]]],
 				...FACETS,
 			};
 			// finding photos looks at enabled products unless told otherwise
@@ -1144,6 +1148,7 @@ frappe.provide("shopify");
 			if (r.pending) pills.push(`<span class="scat-pill is-bad">${__("Waiting to sync")}</span>`);
 			if (r.disabled) pills.push(`<span class="scat-pill is-bad">${__("Disabled here")}</span>`);
 			if (r.needs_fix) pills.push(`<span class="scat-pill is-bad">${__("Needs data fix")}</span>`);
+			if (r.shopify_sync === 0) pills.push(`<span class="scat-pill is-off" title="${__("Sync to Shopify is off for this item")}">${__("Sync off")}</span>`);
 			if (r.img_waiting) pills.push(`<span class="scat-pill is-warn">${__("{0} photos to review", [num(r.img_waiting)])}</span>`);
 			else if (r.img_active) pills.push(`<span class="scat-pill is-ok">${__("{0} photos", [num(r.img_active)])}</span>`);
 			return `<div class="scat-pills">${pills.join("")}</div>`;
@@ -1385,6 +1390,9 @@ frappe.provide("shopify");
 			const photos = !!(this.meta.images && this.meta.images.enabled);
 			if (["find_images", "get_publish"].includes(kind) && !photos) return false;
 			if (kind === "get_publish" && this.meta.images.trial) return false;
+			const sync = (this.filters || {}).sync;
+			if (kind === "sync_on") return sync === "off" || sync === "all";
+			if (kind === "sync_off") return sync !== "off";
 			if (this.bucket !== "all") return true;
 			const f = this.filters;
 			if (kind === "find_images") return !this.all_matching || f.photo === "without";
@@ -1401,11 +1409,11 @@ frappe.provide("shopify");
 			}
 			// prices are worked out and stored even with the integration off; they
 			// reach Shopify once it is on
-			if (kind !== "prices" && this.meta && !this.meta.enabled) {
+			if (kind !== "prices" && !action.now && this.meta && !this.meta.enabled) {
 				frappe.msgprint(__("The Shopify integration is disabled in Shopify Setting."));
 				return;
 			}
-			if (is_active(this.job)) {
+			if (is_active(this.job) && !action.now) {
 				frappe.msgprint(__("Another task is still running. Wait for it to finish or stop it."));
 				return;
 			}
@@ -1432,6 +1440,21 @@ frappe.provide("shopify");
 
 			if (kind === "prices") {
 				this.preview_prices(args);
+				return;
+			}
+			if (action.now) {
+				const n = count === 1 ? __("1 product") : __("{0} products", [num(count)]);
+				const msg = action.value
+					? __("Turn \"Sync to Shopify\" back on for {0}?", [n]) + "<br><br>" + __("They can be sent to Shopify again (Send, or saving the item).")
+					: __("Turn \"Sync to Shopify\" off for {0}?", [n]) + "<br><br>" +
+						__("They are never created in Shopify and leave these lists (filter \"Sync to Shopify: off\" shows them). Their waiting retries stop. Products already in Shopify stay in step. You can change it on the item too.");
+				frappe.confirm(msg, () =>
+					frappe.call({ method: API + action.method, args: Object.assign(args, { value: action.value }), freeze: true }).then(({ message }) => {
+						frappe.show_alert({ message: __("{0}: {1} changed", [action.label, num(message.done)]), indicator: "green" });
+						this.clear_selection(true);
+						this.load();
+					})
+				);
 				return;
 			}
 			const what = count === 1 ? __("1 product") : __("{0} products", [num(count)]);
