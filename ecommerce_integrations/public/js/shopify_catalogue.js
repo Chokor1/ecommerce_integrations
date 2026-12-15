@@ -92,8 +92,8 @@ frappe.provide("shopify");
 					tone: "muted",
 					photos: true,
 					filters: ["brand", "item_group", "gender"],
-					actions: ["publish_images", "reject"],
-					desc: __("Approved photos. They are sent to Shopify every 15 minutes (or now with Publish photos), unless trial mode is on."),
+					actions: ["reject"],
+					desc: __("Approved photos go to Shopify with their product: Publish it in Ready to publish. For products already in Shopify they are also sent every 15 minutes (not in trial mode)."),
 					empty: __("No approved photo is waiting to be published."),
 				},
 				{
@@ -151,8 +151,8 @@ frappe.provide("shopify");
 					label: __("Ready to publish"),
 					always: true,
 					tone: "ok",
-					actions: ["publish"],
-					desc: __("In Shopify with stock, not on the online store yet, and nothing missing: a photo, a Shopify price for every variant, every variant with stock in Shopify, no data to fix, nothing waiting to sync. Publish puts them on the store."),
+					actions: ["publish_ready"],
+					desc: __("Products with everything: stock, a Shopify price for every variant, a photo (in Shopify or approved), no data to fix. Publish does the rest: creates the product in Shopify if needed, sends its approved photos and puts it on the online store."),
 					empty: __("No product is complete and waiting to be published. To publish shows what each product still misses."),
 				},
 			],
@@ -329,6 +329,7 @@ frappe.provide("shopify");
 	const ACTIONS = {
 		send: { label: __("Send to Shopify"), icon: "upload", method: "send_to_shopify", key: "item_code" },
 		publish: { label: __("Publish"), icon: "view", method: "publish", key: "product_id" },
+		publish_ready: { label: __("Publish"), icon: "view", method: "publish_ready_products", key: "item_code" },
 		unpublish: { label: __("Hide from store"), svg: "unpublish", method: "unpublish", key: "product_id" },
 		archive: { label: __("Archive"), svg: "archive", method: "archive", key: "product_id" },
 		sync_off: { label: __("Don't sync to Shopify"), icon: "restriction", method: "set_shopify_sync", key: "item_code", now: true, value: 0 },
@@ -398,6 +399,7 @@ frappe.provide("shopify");
 		send: __("Sending to Shopify"),
 		publish: __("Publishing"),
 		unpublish: __("Hiding from the online store"),
+		publish_ready: __("Publishing"),
 		archive: __("Archiving in Shopify"),
 		import: __("Importing from Shopify"),
 		prices: __("Updating prices"),
@@ -1002,7 +1004,7 @@ frappe.provide("shopify");
 			const img = (this.meta && this.meta.images) || {};
 			if (this.meta && this.section === "publish") {
 				if (!img.enabled) add("warn", __("Photos off"), __("Product photos are off. Turn on \"Find and publish product images\" in Shopify Setting to find, review and publish photos."));
-				else if (img.trial) add("warn", __("Trial mode"), __("Trial mode: photos are found and reviewed, but never sent to Shopify. Turn trial mode off in Shopify Setting when the team is happy with the results."));
+				else if (img.trial) add("warn", __("Trial mode"), __("Trial mode: the automatic runs never send photos to Shopify. Publish in Ready to publish still sends a product with its approved photos."));
 				if (img.enabled && !img.ai) add("warn", __("AI off"), __("AI check is off: add the OpenAI key in Shopify Setting. Until then a person reviews every photo."));
 				const pending = (this.counts || {}).img_ai_pending;
 				if (img.ai && img.auto_approve) add("ok", __("Auto publish ≥ {0}%", [img.min_approve]), __("Photos the AI scores at {0}% or more are approved and published without a person (not in trial mode).", [img.min_approve]));
@@ -1220,7 +1222,8 @@ frappe.provide("shopify");
 			if (r.pending) pills.push(`<span class="scat-pill is-bad">${__("Waiting to sync")}</span>`);
 			if (r.disabled) pills.push(`<span class="scat-pill is-bad">${__("Disabled here")}</span>`);
 			if (r.needs_fix) pills.push(`<span class="scat-pill is-bad">${__("Needs data fix")}</span>`);
-			if (this.bucket === "to_publish" && this.is_ready(r)) pills.push(`<span class="scat-pill is-ok" title="${__("Nothing missing: it is also under Ready to publish")}">${__("Ready")}</span>`);
+			if (r.img_approved && !r.shopify_image && !r.img_live) pills.push(`<span class="scat-pill is-ok">${r.img_approved === 1 ? __("1 photo approved") : __("{0} photos approved", [num(r.img_approved)])}</span>`);
+			if (["to_publish", "to_add", "not_in_shopify"].includes(this.bucket) && this.is_ready(r)) pills.push(`<span class="scat-pill is-ok" title="${__("Nothing missing: it is also under Ready to publish")}">${__("Ready")}</span>`);
 			if (r.shopify_sync === 0) pills.push(`<span class="scat-pill is-off" title="${__("Sync to Shopify is off for this item")}">${__("Sync off")}</span>`);
 			if (r.img_waiting) pills.push(`<span class="scat-pill is-warn">${__("{0} photos to review", [num(r.img_waiting)])}</span>`);
 			else if (r.img_active) pills.push(`<span class="scat-pill is-ok">${__("{0} photos", [num(r.img_active)])}</span>`);
@@ -1272,8 +1275,9 @@ frappe.provide("shopify");
 
 		// same rule as the Ready to publish section
 		is_ready(r) {
-			return !!r.product_id && !r.disabled && r.stock > 0 && (r.shopify_status !== "active" || !r.published)
-				&& !!(r.shopify_image || r.img_live) && !r.unpriced && r.max_rate > 0 && !r.unlinked_in_stock && !r.needs_fix && !r.pending;
+			const off_store = !r.product_id || (!!r.shopify_status && (r.shopify_status !== "active" || !r.published) && !r.unlinked_in_stock);
+			return !r.disabled && r.stock > 0 && off_store && !!(r.shopify_image || r.img_live || r.img_approved)
+				&& !r.unpriced && r.max_rate > 0 && !r.needs_fix && !r.pending;
 		}
 
 		// a lane's own one-click actions on a row
@@ -1284,7 +1288,8 @@ frappe.provide("shopify");
 			const photos = img.enabled && (img.sources || []).includes(r.brand);
 			const out = [];
 			if (["to_publish", "not_in_shopify"].includes(this.bucket) && photos && !r.img_active && !r.shopify_image) out.push(btn("find_images", __("Find photos")));
-			if (["to_publish", "ready_to_publish"].includes(this.bucket)) out.push(btn("publish", __("Publish")));
+			if (this.bucket === "to_publish") out.push(btn("publish", __("Publish")));
+			if (this.bucket === "ready_to_publish") out.push(btn("publish_ready", __("Publish")));
 			if (["live_no_stock", "disabled_live"].includes(this.bucket)) out.push(btn("unpublish", __("Hide from store")), btn("archive", __("Archive")));
 			return out.join("");
 		}
@@ -1484,6 +1489,7 @@ frappe.provide("shopify");
 			else if (r.status === "Failed") note = `<span class="scat-sub is-bad">${esc(r.last_error)}</span>`;
 			else if (r.status === "Approved" && r.last_error)
 				note = `<span class="scat-sub is-warn">${esc(__("Will try again: {0}", [r.last_error]))}</span>`;
+			else if (r.status === "Approved" && !r.shopify_product_id) note = `<span class="scat-sub">${esc(__("Goes to Shopify when the product is published (Ready to publish)"))}</span>`;
 			else if (r.status === "Approved" && r.decided_by) note = `<span class="scat-sub">${esc(__("Approved by {0}", [r.decided_by]))}</span>`;
 			else if (r.status === "Live" && r.live_at) note = `<span class="scat-sub">${esc(__("Live {0}", [frappe.datetime.prettyDate(r.live_at)]))}</span>`;
 			const ai = ai_of(r);
@@ -1650,6 +1656,8 @@ frappe.provide("shopify");
 						: __("New products are created as Draft; use Publish when they are ready.")) +
 					"<br>" + __("Variants without a Shopify price are left out."),
 				publish: __("Set {0} Active and publish them to the online store?", [what]),
+				publish_ready: __("Publish {0}?", [what]) + "<br><br>" +
+					__("Products not in Shopify yet are created first, their approved photos are sent, then they go on the online store."),
 				unpublish: __("Hide {0} from the online store?", [what]) + "<br><br>" +
 					__("They stay in Shopify as they are, with stock and prices still kept up to date. Publish puts them back."),
 				archive: __("Archive {0} in Shopify?", [what]) + "<br><br>" +

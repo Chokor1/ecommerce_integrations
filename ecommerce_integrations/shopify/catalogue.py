@@ -63,10 +63,12 @@ BUCKETS = {
 	"to_publish": "p.product_id is not null and p.disabled = 0 and p.stock > 0 and p.shopify_status is not null"
 	" and (p.shopify_status <> 'active' or p.published = 0)",
 	# not on the store yet, and nothing is missing: publish it
-	"ready_to_publish": "p.product_id is not null and p.disabled = 0 and p.stock > 0 and p.shopify_status is not null"
-	" and (p.shopify_status <> 'active' or p.published = 0)"
-	" and (ifnull(p.shopify_image, '') <> '' or p.img_live > 0)"
-	" and p.unpriced = 0 and p.max_rate > 0 and p.unlinked_in_stock = 0 and p.needs_fix = 0 and p.pending = 0",
+	# in Shopify or not: Publish creates it, sends its approved photos and puts it on the store
+	"ready_to_publish": "p.disabled = 0 and p.stock > 0"
+	" and (p.product_id is null or (p.shopify_status is not null and (p.shopify_status <> 'active' or p.published = 0)"
+	" and p.unlinked_in_stock = 0))"
+	" and (ifnull(p.shopify_image, '') <> '' or p.img_live > 0 or p.img_approved > 0)"
+	" and p.unpriced = 0 and p.max_rate > 0 and p.needs_fix = 0 and p.pending = 0",
 	# customers see it, but there is nothing to sell
 	"live_no_stock": "p.product_id is not null and p.stock <= 0 and p.shopify_status = 'active' and p.published = 1",
 	"needs_fix": "p.needs_fix = 1",
@@ -222,7 +224,7 @@ def _product_sql() -> str:
 				if(lk.name is not null and json_value(sp.variant_prices, concat('$."', lk.variant_id, '"')) is not null and abs(json_value(sp.variant_prices, concat('$."', lk.variant_id, '"')) - {rate_i}) >= 1, 1, 0)) as price_diffs,
 			if(i.name in %(needs_fix)s, 1, 0) as needs_fix,
 			ifnull(rt.pending, 0) as pending,
-			ifnull(im.active, 0) as img_active, ifnull(im.waiting, 0) as img_waiting, ifnull(im.live, 0) as img_live
+			ifnull(im.active, 0) as img_active, ifnull(im.waiting, 0) as img_waiting, ifnull(im.live, 0) as img_live, ifnull(im.approved, 0) as img_approved
 		from tabItem i
 		left join (
 			select if(ifnull(it.variant_of, '') = '', it.name, it.variant_of) as product,
@@ -266,7 +268,8 @@ def _product_sql() -> str:
 		) rt on rt.product = i.name
 		left join (
 			select product, sum(status in ('Checked', 'Approved', 'Publishing', 'Live')) as active,
-				sum(status = 'Checked') as waiting, sum(status = 'Live') as live
+				sum(status = 'Checked') as waiting, sum(status = 'Live') as live,
+				sum(status in ('Approved', 'Publishing')) as approved
 			from `tab{IMAGE}` group by product
 		) im on im.product = i.name
 		where ifnull(i.variant_of, '') = ''
@@ -993,6 +996,7 @@ JOB_LABELS = {
 	"import": "Importing from Shopify",
 	"prices": "Updating prices",
 	"unpublish": "Hiding from the online store",
+	"publish_ready": "Publishing",
 	"archive": "Archiving in Shopify",
 	"find_images": "Looking for photos",
 	"get_publish": "Getting and publishing photos",
@@ -1175,6 +1179,14 @@ def set_shopify_sync(item_codes=None, bucket=None, filters=None, value=0):
 			)
 	frappe.cache().delete_value(NAV_KEY)
 	return {"done": cint(done), "total": len(items)}
+
+
+@frappe.whitelist()
+def publish_ready_products(item_codes=None, bucket=None, filters=None):
+	"""Ready to publish: create the product in Shopify if it isn't there, send its
+	approved photos, put it on the online store. One step for the person."""
+	_check_access()
+	return _start_job("publish_ready", _resolve_targets(item_codes, bucket or "ready_to_publish", filters))
 
 
 @frappe.whitelist()
@@ -1391,6 +1403,7 @@ def run_job(kind: str, targets=None, start=0):
 	handler = {
 		"send": _send_product,
 		"publish": _publish_product,
+		"publish_ready": _publish_ready,
 		"unpublish": _unpublish_product,
 		"archive": _archive_product,
 		"import": _import_product,
@@ -1479,7 +1492,7 @@ def run_job(kind: str, targets=None, start=0):
 	frappe.flags.in_shopify_item_upload = False
 	job = cache.get_value(JOB_KEY) or job
 	job["status"] = end
-	if kind in ("publish_images", "get_publish") and job.get("ok"):
+	if kind in ("publish_images", "get_publish", "publish_ready") and job.get("ok"):
 		_follow_published_photos()
 	frappe.flags.shopify_image_actor = None
 	activity.finish("catalogue_job")
@@ -1710,11 +1723,12 @@ def _create_product_with_variants(template, variant_names):
 def _publish_product(product_id: str) -> str:
 	from ecommerce_integrations.shopify import product as sp
 
-	item_code = frappe.db.get_value(
+	item_code = next(iter(frappe.get_all(
 		"Ecommerce Item",
-		{"integration": MODULE_NAME, "integration_item_code": product_id, "variant_of": ["is", "not set"]},
-		"erpnext_item_code",
-	)
+		filters={"integration": MODULE_NAME, "integration_item_code": product_id, "variant_of": ["is", "not set"]},
+		pluck="erpnext_item_code",
+		limit=1,
+	)), None)
 	if item_code and frappe.db.get_value("Item", item_code, "disabled"):
 		raise SkipProduct(_("Disabled in ERPNext"))
 
@@ -1731,6 +1745,40 @@ def _publish_product(product_id: str) -> str:
 	sp._save_product(product)
 	remember_product(product)
 	return _("Active and published")
+
+
+def _publish_ready(item_code: str) -> str:
+	"""One product from Ready to publish: create, photos, publish."""
+	from ecommerce_integrations.shopify import images
+
+	from ecommerce_integrations.shopify.images import shopify_product_id
+
+	link = lambda: shopify_product_id(item_code) or frappe.db.get_value(
+		"Ecommerce Item", {"erpnext_item_code": item_code, "integration": MODULE_NAME}, "integration_item_code"
+	)
+	notes = []
+	product_id = link()
+	if not product_id:
+		_send_product(item_code)
+		frappe.db.commit()
+		product_id = link()
+		if not product_id:
+			raise Exception(_("Shopify didn't return the new product"))
+		notes.append(_("created in Shopify"))
+	sent = 0
+	for name in frappe.get_all(images.IMAGE, filters={"product": item_code, "status": "Approved"}, pluck="name", order_by="view_index"):
+		try:
+			images.publish(name, wait=False, manual=True)
+			sent += 1
+		except images.NothingToDo:
+			pass
+	if sent:
+		notes.append(_("{0} photos sent").format(sent))
+	try:
+		notes.append(_publish_product(product_id))
+	except SkipProduct as e:
+		notes.append(cstr(e))
+	return " · ".join(notes)
 
 
 def _unpublish_product(product_id: str) -> str:

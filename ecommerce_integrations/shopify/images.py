@@ -378,11 +378,14 @@ def inspect(data, ctype, setting=None, placeholder="") -> dict:
 
 
 def shopify_product_id(product) -> str:
-	return frappe.db.get_value(
+	# get_all, not get_value: v13's get_value reads ["is", "not set"] literally and finds nothing
+	found = frappe.get_all(
 		"Ecommerce Item",
-		{"erpnext_item_code": product, "integration": MODULE_NAME, "variant_of": ["is", "not set"]},
-		"integration_item_code",
+		filters={"erpnext_item_code": product, "integration": MODULE_NAME, "variant_of": ["is", "not set"]},
+		pluck="integration_item_code",
+		limit=1,
 	)
+	return found[0] if found else None
 
 
 def find_for_product(product, setting=None) -> str:
@@ -768,7 +771,7 @@ def get_photos(product, setting=None, publish_now=False) -> str:
 	try:
 		notes.append(find_for_product(template, setting))
 	except NothingToDo as e:
-		pending_ai = frappe.db.exists(IMAGE, {"product": template, "status": "Checked", "ai_model": ["is", "not set"]})
+		pending_ai = frappe.get_all(IMAGE, filters={"product": template, "status": "Checked", "ai_model": ["is", "not set"]}, limit=1)
 		approved = frappe.db.exists(IMAGE, {"product": template, "status": "Approved"})
 		if not pending_ai and not (publish_now and approved):
 			raise
@@ -871,14 +874,15 @@ def _alt_text(rec) -> str:
 	return rec.item_name if not cint(rec.view_index) else f"{rec.item_name} ({rec.view})"
 
 
-def publish(name, wait=True) -> str:
-	"""Give Shopify the photo's address; Shopify downloads and hosts it."""
+def publish(name, wait=True, manual=False) -> str:
+	"""Give Shopify the photo's address; Shopify downloads and hosts it.
+	Trial mode stops the automatic runs; a person's Publish (`manual`) still sends."""
 	from ecommerce_integrations.shopify.connection import temp_shopify_session
 
 	rec = frappe.get_doc(IMAGE, name)
 	if rec.status != "Approved":
 		raise NothingToDo(_("Not approved ({0})").format(_(rec.status)))
-	if trial_mode():
+	if trial_mode() and not manual:
 		raise NothingToDo(_("Trial mode is on: nothing is published"))
 	product_id = rec.shopify_product_id or shopify_product_id(rec.product)
 	if not product_id:
