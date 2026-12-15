@@ -611,6 +611,98 @@ def get_meta():
 	)
 
 
+@frappe.whitelist()
+def get_ai_costs(month=None, start=0):
+	"""What the AI photo check cost: one month in detail (totals, per day, every
+	request) and the last 12 months. From the photo history: each AI request is
+	an "ai_checked" event carrying its cost and tokens."""
+	_check_access()
+	from frappe.utils import add_months, get_first_day, get_last_day, getdate, nowdate
+
+	from ecommerce_integrations.shopify import images
+
+	today = getdate(nowdate())
+	first = get_first_day(f"{month}-01") if month else get_first_day(today)
+	last = get_last_day(first)
+	span = {"from": first, "to": add_months(first, 1)}
+	where = "event = 'ai_checked' and at >= %(from)s and at < %(to)s"
+	photos = "cast(ifnull(json_unquote(json_extract(details, '$.photos')), 0) as unsigned)"
+	tokens = lambda key: f"cast(ifnull(json_unquote(json_extract(details, '$.{key}')), 0) as unsigned)"
+
+	total = frappe.db.sql(
+		f"""select count(*) as requests, count(distinct product) as products, ifnull(sum({photos}), 0) as photos,
+			ifnull(sum(cost), 0) as cost, ifnull(sum({tokens('input_tokens')}), 0) as input_tokens,
+			ifnull(sum({tokens('output_tokens')}), 0) as output_tokens
+		from `tabShopify Image Event` where {where}""",
+		span,
+		as_dict=1,
+	)[0]
+	decided = dict(
+		frappe.db.sql(
+			"""select event, count(*) from `tabShopify Image Event`
+			where event in ('approved', 'rejected') and actor_type = 'Rule' and details like '%%AI check%%'
+				and at >= %(from)s and at < %(to)s group by event""",
+			span,
+		)
+	)
+	days = {
+		cstr(d.day): d
+		for d in frappe.db.sql(
+			f"""select date(at) as day, count(*) as requests, count(distinct product) as products, sum(cost) as cost
+			from `tabShopify Image Event` where {where} group by date(at)""",
+			span,
+			as_dict=1,
+		)
+	}
+	daily = []
+	day = first
+	while day <= last:
+		d = days.get(cstr(day)) or {}
+		daily.append({"day": cstr(day), "cost": flt(d.get("cost"), 6), "requests": cint(d.get("requests")), "products": cint(d.get("products"))})
+		day = frappe.utils.add_days(day, 1)
+
+	year_from = add_months(get_first_day(today), -11)
+	monthly = frappe.db.sql(
+		f"""select date_format(at, '%%Y-%%m') as month, count(*) as requests, count(distinct product) as products,
+			ifnull(sum({photos}), 0) as photos, sum(cost) as cost
+		from `tabShopify Image Event` where event = 'ai_checked' and at >= %(from)s
+		group by 1 order by 1 desc""",
+		{"from": year_from},
+		as_dict=1,
+	)
+	rows = frappe.db.sql(
+		f"""select ev.at, ev.product, it.item_name, it.brand, ev.actor, ev.actor_type, ev.cost, {photos} as photos,
+			{tokens('input_tokens')} as input_tokens, {tokens('output_tokens')} as output_tokens,
+			json_unquote(json_extract(ev.details, '$.model')) as model, json_extract(ev.details, '$.verdicts') as verdicts
+		from `tabShopify Image Event` ev left join tabItem it on it.name = ev.product
+		where ev.event = 'ai_checked' and ev.at >= %(from)s and ev.at < %(to)s
+		order by ev.at desc limit %(start)s, 50""",
+		dict(span, start=max(cint(start), 0)),
+		as_dict=1,
+	)
+	setting = _setting()
+	budget = flt(setting.get("image_ai_monthly_budget"))
+	current = first == get_first_day(today)
+	projected = None
+	if current and today.day >= 3 and total.cost:
+		projected = flt(total.cost) / today.day * last.day
+	return {
+		"month": first.strftime("%Y-%m"),
+		"current": current,
+		"budget": budget,
+		"model": images.ai_model(setting),
+		"total": total,
+		"per_product": flt(total.cost) / total.products if total.products else 0,
+		"projected": projected,
+		"approved_by_ai": cint(decided.get("approved")),
+		"rejected_by_ai": cint(decided.get("rejected")),
+		"daily": daily,
+		"monthly": monthly,
+		"rows": rows,
+		"start": cint(start),
+	}
+
+
 def _images_state(setting) -> dict:
 	from ecommerce_integrations.shopify import images
 

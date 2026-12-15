@@ -269,6 +269,26 @@ frappe.provide("shopify");
 				},
 			],
 		},
+		{
+			key: "ai",
+			group: "tools",
+			label: __("AI expenses"),
+			icon: "money-coins-1",
+			filters: ["month"],
+			more: [],
+			views: [
+				{
+					key: "ai_costs",
+					label: __("AI expenses"),
+					always: true,
+					tone: "muted",
+					custom: true,
+					actions: [],
+					desc: __("What the AI photo check costs: the month against the budget, per day, per month, and every request with the product it was for."),
+					empty: __("No AI checks in this month."),
+				},
+			],
+		},
 	];
 	const GROUP_LABELS = { todo: __("To do"), tools: __("Tools") };
 	// a lane's badge: the views that ask for an action
@@ -387,6 +407,15 @@ frappe.provide("shopify");
 		publish_images: __("Publishing photos"),
 	};
 	const is_photos = (bucket) => !!(BUCKETS[bucket] && BUCKETS[bucket].photos);
+	const is_custom = (bucket) => !!(BUCKETS[bucket] && BUCKETS[bucket].custom);
+	// AI amounts are fractions of a cent: show enough digits to see them
+	const usd = (v) => {
+		v = Number(v) || 0;
+		if (!v) return "$0";
+		return "$" + v.toLocaleString(undefined, { minimumFractionDigits: v < 1 ? 4 : 2, maximumFractionDigits: v < 1 ? 4 : 2 });
+	};
+	const month_name = (ym) => moment(`${ym}-01`).format("MMMM YYYY");
+	const last_months = () => Array.from({ length: 12 }, (x, i) => moment().startOf("month").subtract(i, "months").format("YYYY-MM"));
 
 	shopify.Catalogue = class Catalogue {
 		constructor(wrapper) {
@@ -443,7 +472,7 @@ frappe.provide("shopify");
 
 		filter_keys() {
 			const { main, more } = this.visible_filters();
-			return ["search", ...main, ...more];
+			return is_custom(this.bucket) ? [...main] : ["search", ...main, ...more];
 		}
 
 		active_filters() {
@@ -531,7 +560,7 @@ frappe.provide("shopify");
 					</div>
 					<div class="scat-job-slot"></div>
 					<section class="scat-card">
-						<div class="scat-table-wrap"><table class="scat-table"><thead></thead><tbody></tbody></table><div class="scat-grid" hidden></div></div>
+						<div class="scat-table-wrap"><table class="scat-table"><thead></thead><tbody></tbody></table><div class="scat-grid" hidden></div><div class="scat-panel" hidden></div></div>
 						<div class="scat-foot-bar"></div>
 					</section>
 				</main>`).appendTo(this.$root);
@@ -674,6 +703,12 @@ frappe.provide("shopify");
 				const keys = $(this).closest(".scat-pgroup").find(".scat-icard").map((i, el) => $(el).attr("data-key")).get();
 				me.run_action($(this).attr("data-action"), keys);
 			});
+			this.$main.on("click keydown", ".scat-months tbody tr", function (e) {
+				if (e.type === "keydown" && e.key !== "Enter") return;
+				const m = $(this).attr("data-month");
+				me.set_filter("month", m === moment().format("YYYY-MM") ? "" : m);
+			});
+			this.$main.on("click", ".scat-ai-more", () => this.load_ai_costs(this.ai_rows.length));
 			this.$main.on("click", ".scat-icard-prod", function () {
 				me.open_drawer($(this).attr("data-product"));
 			});
@@ -779,6 +814,7 @@ frappe.provide("shopify");
 
 		// first batch (with section counts); the rest arrive through load_more()
 		load() {
+			if (is_custom(this.bucket)) return this.load_ai_costs();
 			const token = (this.token = Math.random());
 			this.loading_more = false;
 			this.render_head();
@@ -992,7 +1028,7 @@ frappe.provide("shopify");
 		render_head() {
 			const b = BUCKETS[this.bucket];
 			this.$main.find(".scat-title").text(b.label);
-			this.$main.find(".scat-export").toggle(!is_photos(this.bucket) && !!(this.meta ? this.meta.can_manage : true));
+			this.$main.find(".scat-export").toggle(!is_photos(this.bucket) && !is_custom(this.bucket) && !!(this.meta ? this.meta.can_manage : true));
 			this.$main.find(".scat-desc").text(b.desc).attr("title", b.desc).removeClass("is-open").attr("aria-expanded", "false");
 			document.title = `${b.label} · ${__("Shopify Catalogue")}`;
 		}
@@ -1007,6 +1043,7 @@ frappe.provide("shopify");
 				item_group: [__("Any group"), this.meta.item_groups.map((v) => [v, v])],
 				gender: [__("Any gender"), this.meta.genders.map((v) => [v, v])],
 				store: [__("All Shopify stores"), this.meta.stores.map((s) => [s.warehouse, s.name])],
+				month: [__("This month"), last_months().slice(1).map((m) => [m, month_name(m)])],
 				// empty = the default: only items with "Sync to Shopify" on
 				sync: [__("Sync to Shopify: on"), [["off", __("Sync to Shopify: off")], ["all", __("Sync on and off")]]],
 				...FACETS,
@@ -1024,7 +1061,7 @@ frappe.provide("shopify");
 			const set = more.filter((k) => f[k]);
 			const text_of = (k) => (choices[k][1].find(([v]) => v === f[k]) || [])[1] || f[k];
 			const html = `
-				<label class="scat-search">${icon("search")}
+				<label class="scat-search" ${is_custom(this.bucket) ? "hidden" : ""}>${icon("search")}
 					<input class="scat-input" type="search" value="${esc(f.search || "")}"
 						placeholder="${esc(only ? __("Search title or SKU") : __("Search name or code"))}"
 						aria-label="${__("Search")}">
@@ -1068,6 +1105,12 @@ frappe.provide("shopify");
 		show_grid(on) {
 			this.$main.find(".scat-table").prop("hidden", on);
 			this.$main.find(".scat-grid").prop("hidden", !on);
+			this.$main.find(".scat-panel").prop("hidden", true);
+		}
+
+		show_panel() {
+			this.$main.find(".scat-table, .scat-grid").prop("hidden", true);
+			this.$main.find(".scat-panel").prop("hidden", false);
 		}
 
 		render_skeleton() {
@@ -1267,6 +1310,113 @@ frappe.provide("shopify");
 		}
 
 		// ------------------------------------------------------------ render: photo grid
+		// ------------------------------------------------------------ AI expenses
+		load_ai_costs(start) {
+			const token = (this.token = Math.random());
+			this.rows = [];
+			this.total = 0;
+			this.render_head();
+			this.show_panel();
+			const $panel = this.$main.find(".scat-panel");
+			if (!start) $panel.html(`<div class="scat-ai"><div class="scat-skel"><span style="width:40%"></span></div></div>`);
+			this.$main.find(".scat-foot-bar").empty();
+			return frappe
+				.call({ method: API + "get_ai_costs", args: { month: this.filters.month || null, start: start || 0 } })
+				.then(({ message: d }) => {
+					if (token !== this.token) return;
+					if (start) {
+						this.ai_rows = this.ai_rows.concat(d.rows);
+					} else {
+						this.ai = d;
+						this.ai_rows = d.rows;
+					}
+					this.render_ai_costs();
+				});
+		}
+
+		render_ai_costs() {
+			const d = this.ai;
+			const t = d.total;
+			const $panel = this.$main.find(".scat-panel");
+			const pct = d.budget ? Math.min(100, (t.cost / d.budget) * 100) : 0;
+			const tile = (label, value, sub, extra) => `<div class="scat-kpi"><div class="scat-kpi-label">${esc(label)}</div>
+				<div class="scat-kpi-value">${value}</div>${extra || ""}<div class="scat-kpi-sub">${sub}</div></div>`;
+			const budget = d.budget
+				? `<div class="scat-meter" role="img" aria-label="${esc(__("{0}% of the budget used", [pct.toFixed(1)]))}"><span style="width:${Math.max(pct, t.cost ? 1 : 0)}%"></span></div>`
+				: "";
+			const kpis = [
+				tile(d.current ? __("Spent this month") : __("Spent in {0}", [month_name(d.month)]), esc(usd(t.cost)),
+					d.budget ? esc(__("of {0} budget", [usd(d.budget)])) + (d.projected ? " · " + esc(__("about {0} by month end", [usd(d.projected)])) : "") : esc(__("no budget set")), budget),
+				tile(__("Products checked"), esc(num(t.products)), esc(__("{0} photos · {1} requests", [num(t.photos), num(t.requests)]))),
+				tile(__("Cost per product"), esc(usd(d.per_product)), esc(d.model)),
+				tile(__("Decided by the AI"), esc(num(d.approved_by_ai + d.rejected_by_ai)), esc(__("{0} approved · {1} rejected", [num(d.approved_by_ai), num(d.rejected_by_ai)]))),
+			].join("");
+
+			// per day: one series, so one colour and no legend; the table below carries the numbers
+			const max = Math.max(...d.daily.map((x) => x.cost), 0);
+			const bars = d.daily
+				.map((x, i) => {
+					const h = max ? (x.cost / max) * 100 : 0;
+					const day = moment(x.day);
+					const tip = x.cost ? __("{0}: {1} · {2} products", [day.format("D MMM"), usd(x.cost), num(x.products)]) : __("{0}: no checks", [day.format("D MMM")]);
+					return `<div class="scat-bar" tabindex="0" data-tip="${esc(tip)}" aria-label="${esc(tip)}">
+						${x.cost ? `<span style="height:${Math.max(h, 2)}%"></span>` : ""}
+						<em>${i === 0 || (i + 1) % 5 === 0 ? day.format("D") : ""}</em></div>`;
+				})
+				.join("");
+			const chart = max
+				? `<div class="scat-chart"><div class="scat-chart-axis"><span>${esc(usd(max))}</span><span>${esc(usd(max / 2))}</span><span>$0</span></div>
+					<div class="scat-chart-plot">${bars}</div></div>`
+				: `<p class="scat-muted">${__("No AI checks in this month.")}</p>`;
+
+			const months = (d.monthly || [])
+				.map((m) => `<tr class="${m.month === d.month ? "is-on" : ""}" data-month="${esc(m.month)}" tabindex="0">
+					<td>${esc(month_name(m.month))}</td><td class="scat-num">${num(m.products)}</td><td class="scat-num">${num(m.photos)}</td>
+					<td class="scat-num"><b>${esc(usd(m.cost))}</b></td></tr>`)
+				.join("");
+
+			const verdicts = (v) => {
+				try {
+					const counts = {};
+					Object.values(JSON.parse(v || "{}")).forEach((r) => (counts[r] = (counts[r] || 0) + 1));
+					const text = { match: __("match"), unsure: __("not sure"), mismatch: __("wrong") };
+					return Object.entries(counts).map(([k, n]) => `<span class="scat-pill ${k === "match" ? "is-ok" : k === "mismatch" ? "is-bad" : "is-warn"}">${num(n)} ${esc(text[k] || k)}</span>`).join("");
+				} catch (e) {
+					return "";
+				}
+			};
+			const rows = (this.ai_rows || [])
+				.map((r) => `<tr>
+					<td class="scat-nowrap">${esc(moment(r.at).format("D MMM, HH:mm"))}</td>
+					<td><button class="scat-icard-prod" data-product="${esc(r.product)}">${esc(r.item_name || r.product)}</button>
+						<div class="scat-vcode">${esc([r.product, r.brand].filter(Boolean).join(" · "))}</div></td>
+					<td class="scat-num">${num(r.photos)}</td>
+					<td><div class="scat-pills">${verdicts(r.verdicts)}</div></td>
+					<td class="scat-num scat-muted">${num(r.input_tokens)} / ${num(r.output_tokens)}</td>
+					<td class="scat-num"><b>${esc(usd(r.cost))}</b></td>
+					<td class="scat-muted">${esc(r.actor_type === "Job" ? __("{0} (automatic)", [r.actor]) : r.actor)}</td>
+				</tr>`)
+				.join("");
+			const more = this.ai_rows.length < t.requests;
+
+			$panel.html(`<div class="scat-ai">
+				<div class="scat-kpis">${kpis}</div>
+				<div class="scat-ai-grid">
+					<section class="scat-ai-block"><h4 class="scat-h4">${esc(__("Per day · {0}", [month_name(d.month)]))}</h4>${chart}</section>
+					<section class="scat-ai-block"><h4 class="scat-h4">${__("Per month")}</h4>
+						${months ? `<table class="scat-vtable scat-months"><thead><tr><th>${__("Month")}</th><th class="scat-num">${__("Products")}</th><th class="scat-num">${__("Photos")}</th><th class="scat-num">${__("Cost")}</th></tr></thead><tbody>${months}</tbody></table>`
+							: `<p class="scat-muted">${__("No AI checks in the last 12 months.")}</p>`}</section>
+				</div>
+				<section class="scat-ai-block"><h4 class="scat-h4">${esc(__("Every AI check · {0}", [month_name(d.month)]))}</h4>
+					${rows ? `<div class="scat-ai-table"><table class="scat-vtable"><thead><tr><th>${__("When")}</th><th>${__("Product")}</th><th class="scat-num">${__("Photos")}</th>
+						<th>${__("AI said")}</th><th class="scat-num" title="${__("Tokens sent / received")}">${__("Tokens")}</th><th class="scat-num">${__("Cost")}</th><th>${__("Started by")}</th></tr></thead><tbody>${rows}</tbody></table></div>
+						${more ? `<button class="scat-clear scat-ai-more">${__("Load 50 more")}</button>` : ""}`
+						: `<p class="scat-muted">${esc(BUCKETS.ai_costs.empty)}</p>`}
+				</section>
+			</div>`);
+			this.$main.find(".scat-foot-bar").html(`<span>${esc(__("{0} AI checks in {1}", [num(t.requests), month_name(d.month)]))}</span>`);
+		}
+
 		// photos come grouped by product: one block per product, its photos side by side
 		render_grid() {
 			this.show_grid(true);
