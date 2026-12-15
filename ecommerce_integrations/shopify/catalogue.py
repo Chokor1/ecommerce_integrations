@@ -1393,14 +1393,8 @@ def stop_job():
 	return job
 
 
-def run_job(kind: str, targets=None, start=0):
-	"""Work through a Catalogue task in batches of about CHUNK_SECONDS: after each,
-	the rest is queued again behind whatever else waits on the Shopify queue
-	(stock sync, no-stock update), so a run over thousands of products never
-	holds the queue for hours and survives a restart (Resume)."""
-	from ecommerce_integrations.shopify.product import _is_database_error, _is_shop_wide_error, _short_error
-
-	handler = {
+def _handlers() -> dict:
+	return {
 		"send": _send_product,
 		"publish": _publish_product,
 		"publish_ready": _publish_ready,
@@ -1412,7 +1406,53 @@ def run_job(kind: str, targets=None, start=0):
 		"get_publish": _get_and_publish,
 		"ai_check": _ai_check,
 		"publish_images": _publish_image,
-	}[kind]
+	}
+
+
+# One product, done while the person waits: no queue behind the stock sync or
+# the hourly Shopify read (a single Publish could wait minutes there)
+RUN_NOW = ("publish", "publish_ready", "unpublish", "archive")
+
+
+@frappe.whitelist()
+def run_now(kind, target):
+	from ecommerce_integrations.shopify.product import _is_shop_wide_error, _short_error
+
+	_check_access()
+	if kind not in RUN_NOW or not target:
+		frappe.throw(_("This can't be done right away."))
+	user = frappe.session.user
+	# the role check passed; items and links are written with full rights (as the job does)
+	frappe.set_user("Administrator")
+	frappe.flags.in_shopify_item_upload = True
+	frappe.flags.shopify_image_actor = user
+	try:
+		note = _handlers()[kind](cstr(target))
+		frappe.db.commit()
+		return {"ok": True, "note": cstr(note)}
+	except SkipProduct as e:
+		return {"ok": False, "note": cstr(e)}
+	except Exception as e:
+		frappe.db.rollback()
+		frappe.clear_last_message()
+		if _is_shop_wide_error(e):
+			return {"ok": False, "note": _("Shopify is not answering ({0}). Try again later.").format(_short_error(e))}
+		return {"ok": False, "note": _short_error(e)}
+	finally:
+		frappe.flags.in_shopify_item_upload = False
+		frappe.flags.shopify_image_actor = None
+		frappe.set_user(user)
+		frappe.cache().delete_value(NAV_KEY)
+
+
+def run_job(kind: str, targets=None, start=0):
+	"""Work through a Catalogue task in batches of about CHUNK_SECONDS: after each,
+	the rest is queued again behind whatever else waits on the Shopify queue
+	(stock sync, no-stock update), so a run over thousands of products never
+	holds the queue for hours and survives a restart (Resume)."""
+	from ecommerce_integrations.shopify.product import _is_database_error, _is_shop_wide_error, _short_error
+
+	handler = _handlers()[kind]
 	cache = frappe.cache()
 	if targets is None:
 		targets = cache.get_value(JOB_TARGETS_KEY) or []

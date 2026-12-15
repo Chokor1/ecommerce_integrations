@@ -71,7 +71,7 @@ frappe.provide("shopify");
 					label: __("In stock, not on the store"),
 					always: true,
 					tone: "warn",
-					actions: ["publish", "find_images", "get_publish"],
+					actions: ["publish_ready", "find_images", "get_publish"],
 					desc: __("In Shopify with stock, but customers can't see them (Draft, or Active without the online store). Filter by photo: publish the ones that have one, let the AI find photos for the rest, then review them under Photos to review."),
 					empty: __("Every product with stock is on the online store."),
 				},
@@ -263,7 +263,7 @@ frappe.provide("shopify");
 					label: __("All products"),
 					always: true,
 					tone: "muted",
-					actions: ["send", "publish", "unpublish", "archive", "prices", "find_images", "sync_off", "sync_on"],
+					actions: ["send", "publish_ready", "unpublish", "archive", "prices", "find_images", "sync_off", "sync_on"],
 					desc: __("Every template and simple item in ISOFT ERP with its Shopify side. Combine the filters to find any group of products."),
 					empty: __("No products here."),
 				},
@@ -1222,11 +1222,10 @@ frappe.provide("shopify");
 			if (r.pending) pills.push(`<span class="scat-pill is-bad">${__("Waiting to sync")}</span>`);
 			if (r.disabled) pills.push(`<span class="scat-pill is-bad">${__("Disabled here")}</span>`);
 			if (r.needs_fix) pills.push(`<span class="scat-pill is-bad">${__("Needs data fix")}</span>`);
-			if (r.img_approved && !r.shopify_image && !r.img_live) pills.push(`<span class="scat-pill is-ok">${r.img_approved === 1 ? __("1 photo approved") : __("{0} photos approved", [num(r.img_approved)])}</span>`);
+			pills.push(this.photo_pill(r));
 			if (["to_publish", "to_add", "not_in_shopify"].includes(this.bucket) && this.is_ready(r)) pills.push(`<span class="scat-pill is-ok" title="${__("Nothing missing: it is also under Ready to publish")}">${__("Ready")}</span>`);
 			if (r.shopify_sync === 0) pills.push(`<span class="scat-pill is-off" title="${__("Sync to Shopify is off for this item")}">${__("Sync off")}</span>`);
-			if (r.img_waiting) pills.push(`<span class="scat-pill is-warn">${__("{0} photos to review", [num(r.img_waiting)])}</span>`);
-			else if (r.img_active) pills.push(`<span class="scat-pill is-ok">${__("{0} photos", [num(r.img_active)])}</span>`);
+
 			return `<div class="scat-pills">${pills.join("")}</div>`;
 		}
 
@@ -1273,6 +1272,16 @@ frappe.provide("shopify");
 				</td></tr>`;
 		}
 
+		// one label for where the product's photos are
+		photo_pill(r) {
+			const n = (count, one, many) => (count === 1 ? one : __(many, [num(count)]));
+			if (r.shopify_image || r.img_live) return `<span class="scat-pill is-ok">${__("Photo in Shopify")}</span>`;
+			if (r.img_approved) return `<span class="scat-pill is-ok">${n(r.img_approved, __("1 photo approved"), "{0} photos approved")}</span>`;
+			if (r.img_waiting) return `<span class="scat-pill is-warn">${n(r.img_waiting, __("1 photo to review"), "{0} photos to review")}</span>`;
+			if (r.img_active) return `<span class="scat-pill is-off">${__("Photos on the way")}</span>`;
+			return r.product_id || r.stock > 0 ? `<span class="scat-pill is-off">${__("No photo")}</span>` : "";
+		}
+
 		// same rule as the Ready to publish section
 		is_ready(r) {
 			const off_store = !r.product_id || (!!r.shopify_status && (r.shopify_status !== "active" || !r.published) && !r.unlinked_in_stock);
@@ -1288,7 +1297,7 @@ frappe.provide("shopify");
 			const photos = img.enabled && (img.sources || []).includes(r.brand);
 			const out = [];
 			if (["to_publish", "not_in_shopify"].includes(this.bucket) && photos && !r.img_active && !r.shopify_image) out.push(btn("find_images", __("Find photos")));
-			if (this.bucket === "to_publish") out.push(btn("publish", __("Publish")));
+			if (this.bucket === "to_publish") out.push(btn("publish_ready", __("Publish")));
 			if (this.bucket === "ready_to_publish") out.push(btn("publish_ready", __("Publish")));
 			if (["live_no_stock", "disabled_live"].includes(this.bucket)) out.push(btn("unpublish", __("Hide from store")), btn("archive", __("Archive")));
 			return out.join("");
@@ -1587,7 +1596,7 @@ frappe.provide("shopify");
 			if (this.bucket !== "all") return true;
 			const f = this.filters;
 			if (kind === "find_images") return !this.all_matching || f.photo === "without";
-			if (["publish", "unpublish", "archive"].includes(kind)) return !this.all_matching || (!!f.shopify && f.shopify !== "no");
+			if (["publish", "publish_ready", "unpublish", "archive"].includes(kind)) return !this.all_matching || (!!f.shopify && f.shopify !== "no");
 			return true;
 		}
 
@@ -1649,6 +1658,9 @@ frappe.provide("shopify");
 				return;
 			}
 			const what = count === 1 ? __("1 product") : __("{0} products", [num(count)]);
+			// one product: done right away instead of waiting in the queue
+			const one = keys && keys.length === 1 && ["publish", "publish_ready", "unpublish", "archive"].includes(kind)
+				? (action.key === "product_id" ? JSON.parse(args.product_ids)[0] : keys[0]) : null;
 			const messages = {
 				send: __("Send {0} to Shopify?", [what]) + "<br><br>" +
 					(this.meta.new_products_active
@@ -1657,13 +1669,24 @@ frappe.provide("shopify");
 					"<br>" + __("Variants without a Shopify price are left out."),
 				publish: __("Set {0} Active and publish them to the online store?", [what]),
 				publish_ready: __("Publish {0}?", [what]) + "<br><br>" +
-					__("Products not in Shopify yet are created first, their approved photos are sent, then they go on the online store."),
+					__("Products not in Shopify yet are created first, their approved photos are sent, then they go on the online store. Products without a Shopify price are skipped."),
 				unpublish: __("Hide {0} from the online store?", [what]) + "<br><br>" +
 					__("They stay in Shopify as they are, with stock and prices still kept up to date. Publish puts them back."),
 				archive: __("Archive {0} in Shopify?", [what]) + "<br><br>" +
 					__("They leave the online store and every other sales channel, but Shopify keeps their details, photos and history. Publish brings them back."),
 				import: __("Import {0} from Shopify into ERPNext as items?", [what]),
 			};
+			if (one) {
+				frappe.confirm(messages[kind], () =>
+					frappe.call({ method: API + "run_now", args: { kind, target: one }, freeze: true, freeze_message: __("{0}…", [JOB_VERBS[kind]]) })
+						.then(({ message: r }) => {
+							frappe.show_alert({ message: esc(r.note || action.label), indicator: r.ok ? "green" : "orange" }, 7);
+							this.close_drawer();
+							this.load();
+						})
+				);
+				return;
+			}
 			frappe.confirm(messages[kind], () => this.start_job(action, args));
 		}
 
@@ -1988,7 +2011,7 @@ frappe.provide("shopify");
 						? `<button class="scat-btn scat-drawer-act" data-action="find_images" data-key="${esc(item.name)}">${icon("search")}${__("Find photos")}</button>
 							${this.meta.images.trial || !d.product_id ? "" : `<button class="scat-btn scat-drawer-act" data-action="get_publish" data-key="${esc(item.name)}">${icon("upload")}${__("Get & publish")}</button>`}` : ""}
 					${can_send ? `<button class="scat-btn is-primary scat-drawer-act" data-action="send" data-key="${esc(item.name)}">${icon("upload")}${esc(send_label)}</button>` : ""}
-					${can_publish ? `<button class="scat-btn ${can_send ? "" : "is-primary"} scat-drawer-act" data-action="publish" data-key="${esc(item.name)}">${icon("view")}${__("Publish")}</button>` : ""}
+					${can_publish ? `<button class="scat-btn ${can_send ? "" : "is-primary"} scat-drawer-act" data-action="publish_ready" data-key="${esc(item.name)}">${icon("view")}${__("Publish")}</button>` : ""}
 					${this.meta.price_sync && this.meta.price_sync.enabled ? `<button class="scat-btn scat-drawer-act" data-action="prices" data-key="${esc(item.name)}">${icon("money-coins-1")}${__("Update prices")}</button>` : ""}
 					<a class="scat-btn" href="/app/item/${encodeURIComponent(item.name)}">${icon("edit")}${__("Open item")}</a>
 					${admin ? `<a class="scat-btn" href="${admin}" target="_blank" rel="noopener">${icon("arrow-up-right")}${__("Open in Shopify")}</a>` : ""}
