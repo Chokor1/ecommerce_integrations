@@ -807,9 +807,16 @@ def get_photos(product, setting=None, publish_now=False) -> str:
 ADD_MEDIA = """
 mutation AddProductImage($product: ProductUpdateInput!, $media: [CreateMediaInput!]) {
   productUpdate(product: $product, media: $media) {
-    product { id media(last: 1) { nodes { id status mediaContentType } } }
+    product { id media(first: 250) { nodes { id status mediaContentType } } }
     userErrors { field message }
   }
+}"""
+# (Shopify answers "using last without before is not supported" to media(last: 1):
+# read the list from the start and take the photo that wasn't there before)
+
+PRODUCT_MEDIA = """
+query ProductMediaList($id: ID!) {
+  product(id: $id) { media(first: 250) { nodes { id alt status mediaContentType } } }
 }"""
 
 MEDIA_STATUS = """
@@ -870,6 +877,22 @@ def graphql(query, variables) -> dict:
 	raise ShopWideError(_("Shopify kept asking us to slow down"))
 
 
+def _product_media(product_id) -> list:
+	"""The product's photos in Shopify (id, alt, status), oldest first."""
+	data = graphql(PRODUCT_MEDIA, {"id": gid("Product", product_id)})
+	return (((data.get("product") or {}).get("media") or {}).get("nodes")) or []
+
+
+def _left_over_media(media, alt):
+	"""Id of a photo on the product with this alt text that no photo record owns."""
+	candidates = [m.get("id") for m in media if m.get("id") and cstr(m.get("alt")) == cstr(alt)]
+	if not candidates:
+		return None
+	owned = set(frappe.get_all(IMAGE, filters={"shopify_media_id": ["in", candidates]}, pluck="shopify_media_id"))
+	free = [c for c in candidates if c not in owned]
+	return free[0] if free else None
+
+
 def _alt_text(rec) -> str:
 	return rec.item_name if not cint(rec.view_index) else f"{rec.item_name} ({rec.view})"
 
@@ -890,25 +913,36 @@ def publish(name, wait=True, manual=False) -> str:
 
 	@temp_shopify_session
 	def send():
-		data = graphql(
-			ADD_MEDIA,
-			{
-				"product": {"id": gid("Product", product_id)},
-				"media": [{"originalSource": rec.source_url, "alt": _alt_text(rec), "mediaContentType": "IMAGE"}],
-			},
-		)
-		payload = data.get("productUpdate") or {}
-		errors = payload.get("userErrors") or []
-		if errors:
-			message = "; ".join(cstr(e.get("message")) for e in errors)[:500]
-			_set(rec, status="Failed", last_error=message, attempts=cint(rec.attempts) + 1)
-			log_event("failed", product=rec.product, image=rec.name, details={"stage": "send", "error": message})
-			frappe.db.commit()
-			raise ImageFailed(message)
-		nodes = (((payload.get("product") or {}).get("media") or {}).get("nodes")) or []
-		media_id = nodes[-1]["id"] if nodes else None
+		before = _product_media(product_id)
+		left_over = _left_over_media(before, _alt_text(rec))
+		if left_over:
+			# an earlier attempt added this photo but never got its id back: use it, don't add a copy
+			media_id, reused = left_over, True
+		else:
+			data = graphql(
+				ADD_MEDIA,
+				{
+					"product": {"id": gid("Product", product_id)},
+					"media": [{"originalSource": rec.source_url, "alt": _alt_text(rec), "mediaContentType": "IMAGE"}],
+				},
+			)
+			payload = data.get("productUpdate") or {}
+			errors = payload.get("userErrors") or []
+			if errors:
+				message = "; ".join(cstr(e.get("message")) for e in errors)[:500]
+				_set(rec, status="Failed", last_error=message, attempts=cint(rec.attempts) + 1)
+				log_event("failed", product=rec.product, image=rec.name, details={"stage": "send", "error": message})
+				frappe.db.commit()
+				raise ImageFailed(message)
+			nodes = (((payload.get("product") or {}).get("media") or {}).get("nodes")) or []
+			old = {m.get("id") for m in before}
+			new = [n for n in nodes if n.get("id") not in old]
+			media_id, reused = (new[-1]["id"] if new else None), False
 		_set(rec, status="Publishing", shopify_media_id=media_id, shopify_product_id=product_id, attempts=cint(rec.attempts) + 1, last_error=None)
-		log_event("sent", product=rec.product, image=rec.name, details={"media": media_id, "address": rec.source_url})
+		details = {"media": media_id, "address": rec.source_url}
+		if reused:
+			details["reused"] = 1
+		log_event("sent", product=rec.product, image=rec.name, details=details)
 		frappe.db.commit()
 
 		# Shopify downloads the photo in the background: wait a little for the outcome
