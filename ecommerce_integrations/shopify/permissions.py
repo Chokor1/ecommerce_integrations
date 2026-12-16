@@ -7,6 +7,8 @@ but only the Shopify rows: other integrations' logs stay with System Manager.
 Shopify Setting is not opened to it on purpose.
 """
 
+from contextlib import contextmanager
+
 import frappe
 
 from ecommerce_integrations.shopify.constants import MODULE_NAME
@@ -58,3 +60,23 @@ def can_retry(log) -> bool:
 	if roles.intersection(FULL_ROLES):
 		return True
 	return ROLE in roles and log.get("integration") == MODULE_NAME
+
+
+@contextmanager
+def as_administrator():
+	"""Full rights for work done while a person waits (a web request).
+
+	frappe.set_user() points session.sid at the user name and empties session.data.
+	Switching back with set_user(user) alone leaves that emptied session, and the
+	request saves it under the real sid: the person's next page then fails with
+	"User None not found" (404) until they log in again. Put sid, data and
+	form_dict back exactly as they were."""
+	session, form_dict = frappe.local.session, frappe.local.form_dict
+	user, sid, data = session.user, session.sid, session.data
+	frappe.set_user("Administrator")
+	try:
+		yield user
+	finally:
+		frappe.set_user(user)
+		session.sid, session.data = sid, data
+		frappe.local.form_dict = form_dict

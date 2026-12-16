@@ -1431,31 +1431,32 @@ RUN_NOW = ("publish", "publish_ready", "unpublish", "archive")
 def run_now(kind, target):
 	from ecommerce_integrations.shopify.product import _is_shop_wide_error, _short_error
 
+	from ecommerce_integrations.shopify.permissions import as_administrator
+
 	_check_access()
 	if kind not in RUN_NOW or not target:
 		frappe.throw(_("This can't be done right away."))
-	user = frappe.session.user
-	# the role check passed; items and links are written with full rights (as the job does)
-	frappe.set_user("Administrator")
-	frappe.flags.in_shopify_item_upload = True
-	frappe.flags.shopify_image_actor = user
-	try:
-		note = _handlers()[kind](cstr(target))
-		frappe.db.commit()
-		return {"ok": True, "note": cstr(note)}
-	except SkipProduct as e:
-		return {"ok": False, "note": cstr(e)}
-	except Exception as e:
-		frappe.db.rollback()
-		frappe.clear_last_message()
-		if _is_shop_wide_error(e):
-			return {"ok": False, "note": _("Shopify is not answering ({0}). Try again later.").format(_short_error(e))}
-		return {"ok": False, "note": _short_error(e)}
-	finally:
-		frappe.flags.in_shopify_item_upload = False
-		frappe.flags.shopify_image_actor = None
-		frappe.set_user(user)
-		frappe.cache().delete_value(NAV_KEY)
+	# the role check passed; items and links are written with full rights (as the job does).
+	# as_administrator keeps the person's session intact (a bare set_user broke it).
+	with as_administrator() as user:
+		frappe.flags.in_shopify_item_upload = True
+		frappe.flags.shopify_image_actor = user
+		try:
+			note = _handlers()[kind](cstr(target))
+			frappe.db.commit()
+			return {"ok": True, "note": cstr(note)}
+		except SkipProduct as e:
+			return {"ok": False, "note": cstr(e)}
+		except Exception as e:
+			frappe.db.rollback()
+			frappe.clear_last_message()
+			if _is_shop_wide_error(e):
+				return {"ok": False, "note": _("Shopify is not answering ({0}). Try again later.").format(_short_error(e))}
+			return {"ok": False, "note": _short_error(e)}
+		finally:
+			frappe.flags.in_shopify_item_upload = False
+			frappe.flags.shopify_image_actor = None
+			frappe.cache().delete_value(NAV_KEY)
 
 
 def run_job(kind: str, targets=None, start=0):
