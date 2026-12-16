@@ -553,6 +553,8 @@ frappe.provide("shopify");
 						<div class="scat-head-actions">
 							<div class="scat-flags" role="status"></div>
 							<button class="scat-btn is-sm scat-export">${icon("file")}${__("Export CSV")}</button>
+							<a class="scat-btn is-sm scat-log" href="/app/ecommerce-integration-log?integration=shopify" target="_blank" rel="noopener"
+								title="${__("Shopify sync log: errors and Retry")}" hidden>${icon("list")}<span class="scat-log-text">${__("Sync log")}</span></a>
 							<a class="scat-btn is-sm scat-admin" target="_blank" rel="noopener">${icon("arrow-up-right")}${__("Shopify admin")}</a>
 						</div>
 					</header>
@@ -787,6 +789,9 @@ frappe.provide("shopify");
 					? `https://admin.shopify.com/store/${encodeURIComponent(message.shop_handle)}/products`
 					: null;
 				this.$main.find(".scat-admin").toggle(!!admin).attr("href", admin);
+				const errors = message.sync_errors || 0;
+				this.$main.find(".scat-log").prop("hidden", !message.can_manage).toggleClass("has-errors", errors > 0)
+					.find(".scat-log-text").text(errors ? __("Sync errors ({0})", [errors]) : __("Sync log"));
 				if (!message.can_manage) {
 					// photo reviewers only see the photo sections
 					this.$root.addClass("is-reviewer");

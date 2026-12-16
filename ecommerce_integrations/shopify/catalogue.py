@@ -610,7 +610,20 @@ def get_meta():
 		job=_get_job(),
 		activities=activity.current(),
 		can_manage=_can_manage(),
+		sync_errors=_recent_sync_errors(),
 		images=_images_state(setting),
+	)
+
+
+def _recent_sync_errors() -> int:
+	"""Shopify sync failures of the last 7 days, for the "Sync errors" link."""
+	return cint(
+		frappe.db.sql(
+			"""select count(*) from `tabEcommerce Integration Log`
+			where integration = %s and status in ('Error', 'Failed')
+			and creation >= now() - interval 7 day""",
+			MODULE_NAME,
+		)[0][0]
 	)
 
 

@@ -261,6 +261,9 @@ body.scat-page .scat { --navbar-height: 0px; }
 .scat-btn.is-sm { height: 28px; padding: 0 10px; font-size: 12.5px; }
 .scat-btn.is-sm.is-icon { width: 28px; padding: 0; }
 .scat-btn.is-busy svg.icon { animation: scatSpin 0.9s linear infinite; }
+.scat-btn[hidden] { display: none; }
+.scat-log.has-errors { color: var(--sc-bad); border-color: var(--sc-bad-soft); background: var(--sc-bad-soft); }
+.scat-log.has-errors svg.icon { stroke: var(--sc-bad); }
 @keyframes scatSpin { to { transform: rotate(360deg); } }
 
 /* quick views of the section */

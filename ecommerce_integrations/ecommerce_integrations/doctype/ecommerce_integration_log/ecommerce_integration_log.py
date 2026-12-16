@@ -130,9 +130,13 @@ def resync(method, name, request_data):
 
 
 def _retry_job(job: str):
-	frappe.only_for("System Manager")
+	from ecommerce_integrations.shopify import permissions
+
+	frappe.only_for(("System Manager", permissions.ROLE))
 
 	doc = frappe.get_doc("Ecommerce Integration Log", job)
+	if not permissions.can_retry(doc):
+		frappe.throw(_("You can retry only Shopify sync errors."), frappe.PermissionError)
 	if not doc.method.startswith("ecommerce_integrations.") or doc.status != "Error":
 		return
 

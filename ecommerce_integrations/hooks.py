@@ -90,13 +90,16 @@ before_uninstall = "ecommerce_integrations.uninstall.before_uninstall"
 # -----------
 # Permissions evaluated in scripted ways
 
-# permission_query_conditions = {
-# 	"Event": "frappe.desk.doctype.event.event.get_permission_query_conditions",
-# }
-#
-# has_permission = {
-# 	"Event": "frappe.desk.doctype.event.event.has_permission",
-# }
+# Shopify Catalogue Manager reads only the Shopify rows of these two
+permission_query_conditions = {
+	"Ecommerce Integration Log": "ecommerce_integrations.shopify.permissions.log_query_conditions",
+	"Ecommerce Item": "ecommerce_integrations.shopify.permissions.item_query_conditions",
+}
+
+has_permission = {
+	"Ecommerce Integration Log": "ecommerce_integrations.shopify.permissions.log_has_permission",
+	"Ecommerce Item": "ecommerce_integrations.shopify.permissions.item_has_permission",
+}
 
 # DocType Class
 # ---------------
